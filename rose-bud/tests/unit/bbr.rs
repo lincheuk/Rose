@@ -693,9 +693,10 @@ fn a_late_acknowledgement_after_a_pause_does_not_replace_the_minimum() {
     bbr.min_rtt = Some(rtt);
 
     // Nothing in flight for longer than the minimum is good for, then two packets,
-    // one a little after the other. Each is answered when the peer's timer ran out.
+    // the second when the first was answered on the other side. Each is answered
+    // when the peer's timer ran out.
     let again = start + MIN_RTT_WINDOW + Duration::from_secs(1);
-    let then = again + Duration::from_millis(1);
+    let then = again + Duration::from_millis(26);
     bbr.sent(again);
     bbr.sent(then);
     bbr.acked(again + rtt + ACK_DELAY, again, PACKET, false);

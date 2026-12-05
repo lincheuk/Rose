@@ -1294,8 +1294,9 @@ carries. The same holds afterwards for samples from packets sent before everythi
 from the measurement has arrived. The measurement is left out when the minimum is
 found too old after nothing was in flight: the sample met no queue of this
 connection and replaces the minimum as it is, unless its acknowledgement covers
-fewer packets than the peer acknowledges at once and may therefore have waited for
-the peer's timer; then the old minimum stays until one comes that did not wait.
+fewer packets than the peer acknowledges at once and comes 12.5 ms or more after
+the one before it, and may therefore have waited for the peer's timer; then the old
+minimum stays until one comes that did not wait.
 `gain` is 2 until the
 bandwidth stops growing by 25 % over three round trips; the window then is one
 `bandwidth * (min_rtt + allowance) + 3 packets`, without `held`, until no more than

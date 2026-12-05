@@ -122,7 +122,9 @@
 //!   when its timer runs out, and a minimum of the round trip plus 25 ms would
 //!   open the window of what follows by 25 ms of bandwidth, many times what a
 //!   short path holds. The old minimum stays, and the pause counts as not over,
-//!   until an acknowledgement comes that did not wait.
+//!   until an acknowledgement comes that did not wait: one that covers as much as
+//!   the peer acknowledges by count, or one that follows another within half the
+//!   time of the timer.
 //! * **Startup** runs with a gain of 2, which doubles the rate every round trip, until
 //!   the bandwidth grew by less than 25 % over three round trips. **Drain** then waits
 //!   until no more than one bandwidth-delay product and the allowance are in flight
@@ -294,6 +296,8 @@ pub struct Bbr {
     batch_rtt: Option<Duration>,
     /// Bytes the current batch acknowledged.
     batch_acked: u64,
+    /// When the batch before it arrived.
+    acknowledged: Instant,
     /// The largest batch of the last round trips, in bytes.
     largest_batch: MaxFilter,
 
@@ -326,7 +330,7 @@ pub struct Bbr {
     /// ProbeRTT has arrived.
     probe_rtt_mark: u64,
     /// ProbeRTT is over, and no delivery rate sample since came from a packet sent
-    /// after that.
+    /// after everything from it had arrived.
     recovering: bool,
 }
 
@@ -345,6 +349,7 @@ impl Bbr {
             sample: None,
             batch_rtt: None,
             batch_acked: 0,
+            acknowledged: now,
             largest_batch: MaxFilter::default(),
             round: 0,
             next_round_delivered: 0,
@@ -463,11 +468,16 @@ impl Bbr {
         self.mode == Mode::ProbeRtt || self.recovering
     }
 
-    /// Whether an acknowledgement of `batch` bytes may have waited for the peer's
-    /// timer: the peer acknowledges several packets at once, and this
-    /// acknowledgement covers fewer than it waits for.
-    fn waited(&self, batch: f64) -> bool {
-        batch < self.probe_rtt_room() as f64
+    /// Whether an acknowledgement of `batch` bytes that comes `since` after the one
+    /// before it may have waited for the peer's timer: the peer acknowledges several
+    /// packets at once, this acknowledgement covers fewer than it waits for, and
+    /// there was time for the timer. The timer starts with a packet that arrives
+    /// after an acknowledgement was sent, so two acknowledgements in quick
+    /// succession mean that the second was sent for another reason: enough packets,
+    /// or one out of order. Half the timer is allowed for what the way back does to
+    /// the distance between them.
+    fn waited(&self, batch: f64, since: Duration) -> bool {
+        since >= MAX_HELD_TIME / 2 && batch < self.probe_rtt_room() as f64
     }
 
     /// Ends ProbeRTT with `in_flight` bytes on the way.
@@ -551,8 +561,10 @@ impl Bbr {
         let batch = std::mem::take(&mut self.batch_acked) as f64;
         if let Some(rtt) = self.batch_rtt.take() {
             // Judged by what the peer did until now, before this batch counts.
-            let waited = self.waited(batch);
+            let since = now.saturating_duration_since(self.acknowledged);
+            let waited = self.waited(batch, since);
             self.update_min_rtt(now, rtt, waited);
+            self.acknowledged = now;
         }
         // In ProbeRTT only what is larger than anything before: its acknowledgements
         // are as small as its window, and must not age the others out.
@@ -575,7 +587,10 @@ impl Bbr {
                 // What the window of ProbeRTT lets through is no more a measure of
                 // the path than what an idle application sends.
                 let limited = flight.app_limited || self.app_limited || self.mode == Mode::ProbeRtt;
-                if !limited {
+                // A packet sent when everything from ProbeRTT had arrived: its
+                // sample is of the path again, or of an application with little to
+                // send, which is dealt with as ever.
+                if self.mode != Mode::ProbeRtt && flight.delivered >= self.probe_rtt_mark {
                     self.recovering = false;
                 }
                 if !limited || rate > self.bandwidth.get() {
