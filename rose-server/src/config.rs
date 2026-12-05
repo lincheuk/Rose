@@ -1404,6 +1404,11 @@ fn bud_config(
     if let Some(ports) = opt_str(obj, "hop_ports", path)? {
         let ports = rose_bud::PortSet::parse(ports)
             .map_err(|e| format!("{path}.hop_ports: {e} (expected ports and ranges, such as \"20000-20063\")"))?;
+        if cfg.listen.port == 0 {
+            return Err(format!(
+                "{path}.hop_ports: needs a \"port\" other than 0 (clients have to know every port of the set)"
+            ));
+        }
         cfg = cfg.with_hop_ports(Some(ports));
         if cfg.listen_ports().len() > rose_bud::MAX_LISTEN_PORTS {
             return Err(format!(
@@ -2224,6 +2229,11 @@ mod tests {
             let message = load_str(&raw).err().expect("config must be rejected");
             assert!(message.contains(expect), "{option}: {message}");
         }
+        // The system would pick the inbound's own port; no client could know the set.
+        let raw = bud_inbound(&private_key, &format!(r#"{users}, "hop_ports": "20000-20002""#))
+            .replace(r#""port": 4433"#, r#""port": 0"#);
+        let message = load_str(&raw).err().expect("config must be rejected");
+        assert!(message.contains(".hop_ports: needs a \"port\" other than 0"), "{message}");
         // 1023 more ports and the inbound's own make 1024.
         let raw = bud_inbound(&private_key, &format!(r#"{users}, "hop_ports": "20000-21022""#));
         assert!(load_str(&raw).is_ok());
