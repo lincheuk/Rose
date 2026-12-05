@@ -102,12 +102,27 @@
 //!   reason the round trips of a ProbeRTT that interrupts Startup do not count
 //!   as round trips in which the bandwidth failed to grow.
 //!
-//!   There is no ProbeRTT when the minimum is found expired by the first
-//!   acknowledgement after nothing was in flight. Nothing of this connection is
-//!   queued then, so the sample that replaces the minimum is as good as any that
-//!   ProbeRTT would take, and ProbeRTT would hold back for 200 ms exactly the
-//!   data that the pause ended with: on a proxy, every page that is loaded more
-//!   than ten seconds after the last one.
+//!   All of this holds a little longer than ProbeRTT itself. What arrives in the
+//!   first round trip afterwards was sent under its window, so a packet sent in
+//!   that round trip still yields the rate of the window. Packets sent before
+//!   everything from ProbeRTT has arrived are marked as packets of an idle
+//!   application are, and the count of round trips starts again with the first
+//!   sample from a packet without that mark. Without this a maximum that had one
+//!   round trip left when ProbeRTT began ended with the first round trip after
+//!   it, and the estimate was the rate of fifteen packets per round trip.
+//!
+//!   There is no ProbeRTT when the minimum is found expired after nothing was in
+//!   flight. Nothing of this connection is queued then, so the sample that
+//!   replaces the minimum is as good as any that ProbeRTT would take, and
+//!   ProbeRTT would hold back for 200 ms exactly the data that the pause ended
+//!   with: on a proxy, every page that is loaded more than ten seconds after the
+//!   last one. One kind of sample is not taken for the expired minimum then: that
+//!   of an acknowledgement which covers less than the peer acknowledges by count.
+//!   A pause often ends with a request of a few packets; the peer answers those
+//!   when its timer runs out, and a minimum of the round trip plus 25 ms would
+//!   open the window of what follows by 25 ms of bandwidth, many times what a
+//!   short path holds. The old minimum stays, and the pause counts as not over,
+//!   until an acknowledgement comes that did not wait.
 //! * **Startup** runs with a gain of 2, which doubles the rate every round trip, until
 //!   the bandwidth grew by less than 25 % over three round trips. **Drain** then waits
 //!   until no more than one bandwidth-delay product and the allowance are in flight
@@ -269,7 +284,8 @@ pub struct Bbr {
     flights: VecDeque<Flight>,
     /// Nothing was in flight after the last batch of acknowledgements.
     idle: bool,
-    /// Sending began again after that, and no acknowledgement came since.
+    /// Sending began again after that, and no acknowledgement came since that the
+    /// peer sent without waiting for more packets.
     restarted: bool,
     app_limited: bool,
     /// The newest flight acknowledged in the current batch of acknowledgements.
@@ -306,6 +322,12 @@ pub struct Bbr {
 
     // ProbeRTT.
     probe_rtt_done: Option<Instant>,
+    /// What `delivered` is when everything sent under the window of the last
+    /// ProbeRTT has arrived.
+    probe_rtt_mark: u64,
+    /// ProbeRTT is over, and no delivery rate sample since came from a packet sent
+    /// after that.
+    recovering: bool,
 }
 
 impl Bbr {
@@ -339,6 +361,8 @@ impl Bbr {
             cycle_index: 0,
             cycle_stamp: now,
             probe_rtt_done: None,
+            probe_rtt_mark: 0,
+            recovering: false,
         }
     }
 
@@ -431,10 +455,27 @@ impl Bbr {
         batch.min(bound) as u64
     }
 
-    /// Ends ProbeRTT.
-    fn leave_probe_rtt(&mut self, now: Instant) {
+    /// Whether what is delivered now says how large the window of ProbeRTT was
+    /// and not what the path carries: during ProbeRTT, and after it until a
+    /// delivery rate sample comes from a packet sent when everything from ProbeRTT
+    /// had arrived.
+    fn probing(&self) -> bool {
+        self.mode == Mode::ProbeRtt || self.recovering
+    }
+
+    /// Whether an acknowledgement of `batch` bytes may have waited for the peer's
+    /// timer: the peer acknowledges several packets at once, and this
+    /// acknowledgement covers fewer than it waits for.
+    fn waited(&self, batch: f64) -> bool {
+        batch < self.probe_rtt_room() as f64
+    }
+
+    /// Ends ProbeRTT with `in_flight` bytes on the way.
+    fn leave_probe_rtt(&mut self, now: Instant, in_flight: u64) {
         self.min_rtt_stamp = now;
         self.probe_rtt_done = None;
+        self.probe_rtt_mark = self.delivered.saturating_add(in_flight);
+        self.recovering = true;
         // Back to the search for the bandwidth only if it did not end in the
         // meantime: nothing would end it a second time.
         if self.filled {
@@ -461,7 +502,11 @@ impl Bbr {
             delivered: self.delivered,
             delivered_time: self.delivered_time,
             first_sent: self.first_sent,
-            app_limited: self.app_limited,
+            // The rate at which what was sent under the window of ProbeRTT arrives
+            // is no more a measure of the path than that of an idle application.
+            app_limited: self.app_limited
+                || self.mode == Mode::ProbeRtt
+                || self.delivered < self.probe_rtt_mark,
         });
     }
 
@@ -503,14 +548,15 @@ impl Bbr {
     /// machine.
     fn end_acks(&mut self, now: Instant, in_flight: u64) {
         self.idle = in_flight == 0;
-        if let Some(rtt) = self.batch_rtt.take() {
-            self.update_min_rtt(now, rtt);
-            self.restarted = false;
-        }
         let batch = std::mem::take(&mut self.batch_acked) as f64;
+        if let Some(rtt) = self.batch_rtt.take() {
+            // Judged by what the peer did until now, before this batch counts.
+            let waited = self.waited(batch);
+            self.update_min_rtt(now, rtt, waited);
+        }
         // In ProbeRTT only what is larger than anything before: its acknowledgements
         // are as small as its window, and must not age the others out.
-        if batch > 0.0 && (self.mode != Mode::ProbeRtt || batch > self.largest_batch.get()) {
+        if batch > 0.0 && (!self.probing() || batch > self.largest_batch.get()) {
             self.largest_batch.update(self.round, batch);
         }
         let mut round_start = false;
@@ -529,6 +575,9 @@ impl Bbr {
                 // What the window of ProbeRTT lets through is no more a measure of
                 // the path than what an idle application sends.
                 let limited = flight.app_limited || self.app_limited || self.mode == Mode::ProbeRtt;
+                if !limited {
+                    self.recovering = false;
+                }
                 if !limited || rate > self.bandwidth.get() {
                     self.bandwidth.update(self.round, rate);
                 }
@@ -540,20 +589,35 @@ impl Bbr {
         self.advance(now, in_flight, round_start);
     }
 
-    fn update_min_rtt(&mut self, now: Instant, rtt: Duration) {
+    /// Takes the round-trip sample of a batch of acknowledgements. `waited`: the
+    /// peer may have held the acknowledgement back until its timer ran out.
+    fn update_min_rtt(&mut self, now: Instant, rtt: Duration, waited: bool) {
         let expired = now.saturating_duration_since(self.min_rtt_stamp) >= MIN_RTT_WINDOW;
+        let lower = self.min_rtt.is_none_or(|min_rtt| rtt <= min_rtt);
+        if self.restarted && waited {
+            // After a pause, and the peer's timer may be part of the sample: it
+            // does not replace a minimum, expired or not, that it is not below.
+            // There is no ProbeRTT either, and the pause is not over. See the
+            // module documentation.
+            if lower {
+                self.min_rtt = Some(rtt);
+                self.min_rtt_stamp = now;
+            }
+            return;
+        }
         // An expired minimum is replaced by whatever is measured now, queue included;
         // ProbeRTT then drains the queue and lower samples win.
-        if expired || self.min_rtt.is_none_or(|min_rtt| rtt <= min_rtt) {
+        if expired || lower {
             self.min_rtt = Some(rtt);
             self.min_rtt_stamp = now;
         }
         // Not after a pause: nothing was queued when this sample was sent, so it is
-        // what ProbeRTT would measure. See the module documentation.
+        // what ProbeRTT would measure.
         if expired && self.mode != Mode::ProbeRtt && !self.restarted {
             self.mode = Mode::ProbeRtt;
             self.probe_rtt_done = None;
         }
+        self.restarted = false;
     }
 
     fn end_round(&mut self) {
@@ -561,7 +625,7 @@ impl Bbr {
         // The round trips of ProbeRTT say nothing about the path's rate. They do
         // not age what was measured before them: `round` only dates the samples of
         // the two maxima, and stands still.
-        let probing = self.mode == Mode::ProbeRtt;
+        let probing = self.probing();
         if !probing {
             self.round += 1;
             self.bandwidth.expire(self.round);
@@ -652,7 +716,7 @@ impl Bbr {
                 }
                 Some(done) => {
                     if now >= done && round_start {
-                        self.leave_probe_rtt(now);
+                        self.leave_probe_rtt(now, in_flight);
                     }
                 }
             },

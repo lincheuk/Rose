@@ -429,6 +429,12 @@ fn probe_rtt_keeps_what_was_measured_before_it() {
     assert_eq!(bbr.largest_batch.get(), (11 * PACKET) as f64);
     bbr.advance(now, 0, true);
     assert_eq!(bbr.mode, Mode::ProbeBw);
+    // Nor do they age until a sample of the path has arrived (the next test).
+    for _ in 0..20 {
+        bbr.end_round();
+    }
+    assert_eq!(bbr.bandwidth(), 1_000_000);
+    bbr.recovering = false;
     // Nine round trips later both still count, and one more ends them: they have
     // the ten round trips they had before ProbeRTT, not ten new ones.
     for _ in 0..9 {
@@ -593,13 +599,13 @@ fn probe_rtt_from_startup(lossy_round: bool) -> Mode {
     let start = Instant::now();
     let mut bbr = Bbr::new(start, MTU);
     assert_eq!(bbr.mode, Mode::Startup);
-    bbr.update_min_rtt(start, Duration::from_millis(50));
+    bbr.update_min_rtt(start, Duration::from_millis(50), false);
     // The search has found something, and expects a quarter more.
     bbr.bandwidth.reset(0, 500_000.0);
     bbr.full_bandwidth = 500_000.0;
     // The minimum expires while the search for the bandwidth is still on.
     let now = start + MIN_RTT_WINDOW;
-    bbr.update_min_rtt(now, Duration::from_millis(50));
+    bbr.update_min_rtt(now, Duration::from_millis(50), false);
     assert_eq!(bbr.mode, Mode::ProbeRtt);
     if lossy_round {
         // A round that lost three packets in ten ends the search.
@@ -621,6 +627,100 @@ fn probe_rtt_from_startup(lossy_round: bool) -> Mode {
     let done = bbr.probe_rtt_done.expect("the window is at its minimum");
     bbr.advance(done, 0, true);
     bbr.mode
+}
+
+/// What arrives in the first round trip after ProbeRTT was sent under its window. A
+/// packet sent in that round trip yields the rate of the window, not of the path,
+/// and a maximum with one round trip left must not end before a sample of the path
+/// can take its place.
+#[test]
+fn the_round_trip_after_probe_rtt_measures_its_window_too() {
+    let now = Instant::now();
+    let rtt = Duration::from_millis(100);
+    let mut bbr = Bbr::new(now, MTU);
+    bbr.filled = true;
+    bbr.min_rtt = Some(rtt);
+    bbr.bandwidth.update(0, 1_000_000.0);
+    bbr.round = 9;
+    bbr.mode = Mode::ProbeRtt;
+    bbr.probe_rtt_done = Some(now);
+    // ProbeRTT ends with four packets on the way.
+    bbr.sent(now);
+    bbr.advance(now, 4 * PACKET, true);
+    assert_eq!(bbr.mode, Mode::ProbeBw);
+    // The first packet under the window of ProbeBW leaves before they arrive.
+    let first = now + Duration::from_millis(1);
+    bbr.sent(first);
+
+    for _ in 0..4 {
+        bbr.acked(now + rtt, now, PACKET, false);
+    }
+    bbr.end_acks(now + rtt, 50 * PACKET);
+    assert_eq!(bbr.bandwidth(), 1_000_000);
+    // All that arrived before its acknowledgement are those four packets.
+    bbr.acked(first + rtt, first, PACKET, false);
+    bbr.end_acks(first + rtt, 50 * PACKET);
+    assert_eq!(bbr.bandwidth(), 1_000_000);
+    assert!(bbr.recovering);
+
+    // A packet sent now is answered after fifty others: 600 000 bytes per second.
+    let second = first + rtt;
+    bbr.sent(second);
+    for _ in 0..50 {
+        bbr.acked(second + rtt, second, PACKET, false);
+    }
+    bbr.end_acks(second + rtt, 50 * PACKET);
+    assert!(!bbr.recovering);
+    // Now the old maximum has had its ten round trips.
+    let bandwidth = bbr.bandwidth();
+    assert!(
+        (590_000..=610_000).contains(&bandwidth),
+        "bandwidth estimate {bandwidth}"
+    );
+}
+
+/// A pause often ends with a few packets, which a peer that acknowledges eleven at
+/// once answers when its timer runs out. That sample is the round trip plus 25 ms:
+/// it must not become the minimum, which would open the window of what follows by
+/// 25 ms of bandwidth.
+#[test]
+fn a_late_acknowledgement_after_a_pause_does_not_replace_the_minimum() {
+    let start = Instant::now();
+    let rtt = Duration::from_millis(5);
+    let mut bbr = Bbr::new(start, MTU);
+    bbr.bandwidth.reset(0, 1_000_000.0);
+    bbr.largest_batch.reset(0, (11 * PACKET) as f64);
+    bbr.min_rtt = Some(rtt);
+
+    // Nothing in flight for longer than the minimum is good for, then two packets,
+    // one a little after the other. Each is answered when the peer's timer ran out.
+    let again = start + MIN_RTT_WINDOW + Duration::from_secs(1);
+    let then = again + Duration::from_millis(1);
+    bbr.sent(again);
+    bbr.sent(then);
+    bbr.acked(again + rtt + ACK_DELAY, again, PACKET, false);
+    bbr.end_acks(again + rtt + ACK_DELAY, PACKET);
+    assert_eq!(bbr.min_rtt(), Some(rtt));
+    assert_ne!(bbr.mode, Mode::ProbeRtt);
+    // The second finds something in flight before it, and is treated the same: the
+    // pause is not over until an acknowledgement comes that did not wait.
+    assert!(bbr.restarted);
+    bbr.acked(then + rtt + ACK_DELAY, then, PACKET, false);
+    bbr.end_acks(then + rtt + ACK_DELAY, 0);
+    assert_eq!(bbr.min_rtt(), Some(rtt));
+    assert_ne!(bbr.mode, Mode::ProbeRtt);
+
+    // Eleven packets are answered at once: that is the path, a little longer now.
+    let longer = Duration::from_millis(6);
+    let bulk = again + Duration::from_secs(1);
+    bbr.sent(bulk);
+    for _ in 0..11 {
+        bbr.acked(bulk + longer, bulk, PACKET, false);
+    }
+    bbr.end_acks(bulk + longer, PACKET);
+    assert_eq!(bbr.min_rtt(), Some(longer));
+    assert_ne!(bbr.mode, Mode::ProbeRtt, "nothing was queued: no ProbeRTT");
+    assert!(!bbr.restarted);
 }
 
 /// After a pause the first acknowledgement measures a path on which nothing of this
