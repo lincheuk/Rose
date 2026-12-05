@@ -753,6 +753,23 @@ fn a_leftover_post_of_another_controller_is_not_counted() {
 }
 
 #[test]
+fn only_wake_ups_missed_in_a_row_stop_the_pacer() {
+    let now = Instant::now();
+    let (mut controller, handle) = brutal(1_000_000, now);
+    // Two packets in one datagram: the second finds the wake-up of the first, and
+    // then the poller collects. That is one missed wake-up at a time, not a socket
+    // nobody polls, however long it goes on.
+    for _ in 0..100 {
+        controller.sent_at(now, 1200);
+        controller.sent_at(now, 1200);
+        take_pacing_wake();
+    }
+    assert!(handle.pacing_wakes() > 150);
+    assert!(controller.missed_wakes <= 1);
+    assert!(controller.is_paced() && handle.is_paced());
+}
+
+#[test]
 fn a_cloned_controller_keeps_its_pacer() {
     let now = Instant::now();
     let (mut controller, _) = brutal(1_000_000, now);

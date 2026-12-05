@@ -610,6 +610,25 @@ fn a_full_reply_table_evicts_and_stays_usable() {
 }
 
 #[test]
+fn a_full_reply_table_evicts_the_clients_heard_longest_ago() {
+    let replies = ReplyPorts::new(Duration::from_secs(600), 32);
+    let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
+    // Heard in this order, the first ones refreshed last.
+    for index in 0..32 {
+        replies.heard_at(client(index), 1, u32::from(index));
+    }
+    replies.heard_at(client(0), 1, 40);
+    replies.heard_at(client(1), 1, 41);
+    // One more: a sixteenth of the table goes, the two that were silent the longest.
+    replies.heard_at(client(32), 1, 42);
+    assert_eq!((replies.len(), replies.evicted()), (31, 2));
+    let gone: Vec<u16> = (0..33)
+        .filter(|index| replies.get(client(*index)) == 0)
+        .collect();
+    assert_eq!(gone, [2, 3]);
+}
+
+#[test]
 fn expired_reply_entries_make_room_before_anything_is_evicted() {
     let replies = ReplyPorts::new(Duration::from_secs(60), 4);
     let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
@@ -845,7 +864,7 @@ async fn every_port_of_a_listener_gets_read() {
         Poll::Ready(Ok(()))
     ));
     // One that did is waited for (and is writable again at once here).
-    BLOCKED.set(Some(2));
+    BLOCKED.set(Some((server.id(), 2)));
     let polled = tokio::time::timeout(
         Duration::from_secs(5),
         std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)),
@@ -853,6 +872,23 @@ async fn every_port_of_a_listener_gets_read() {
     .await
     .expect("writable");
     assert!(polled.is_ok());
+    assert_eq!(BLOCKED.take(), None);
+
+    // What another socket set left behind on this thread is not this poller's: the
+    // other set may have more sockets than this one, and its entry stays for it.
+    let foreign = Some((server.id() + 1, 1000));
+    BLOCKED.set(foreign);
+    assert!(matches!(
+        poller.as_mut().poll_writable(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(BLOCKED.get(), foreign);
+    // An entry of this set that names no socket of it is dropped.
+    BLOCKED.set(Some((server.id(), 1000)));
+    assert!(matches!(
+        poller.as_mut().poll_writable(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
     assert_eq!(BLOCKED.take(), None);
 }
 

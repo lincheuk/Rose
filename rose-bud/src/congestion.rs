@@ -130,7 +130,8 @@ const WINDOW_CLOSED: u64 = 1;
 /// this rate, so an acknowledgement never waits longer for the pacer than the peer's
 /// `max_ack_delay` (25 ms) allows for.
 pub const MIN_BRUTAL_RATE: u64 = 65_536;
-/// Own wake-ups found uncollected before the controller stops trusting the poller.
+/// Own wake-ups found uncollected in a row before the controller stops trusting the
+/// poller.
 const MAX_MISSED_WAKES: u8 = 3;
 
 /// Whether a rate from a configuration can be used: zero (not set) or at least
@@ -461,6 +462,11 @@ impl Brutal {
                 self.shared.window_only.store(true, Ordering::Relaxed);
                 PACING_WAKE.with(|slot| slot.set(None));
             }
+        } else {
+            // Collected: only wake-ups missed in a row say that nobody collects them.
+            // Two packets in one datagram leave one behind now and then, and counted
+            // over the life of a connection those would add up.
+            self.missed_wakes = 0;
         }
     }
 

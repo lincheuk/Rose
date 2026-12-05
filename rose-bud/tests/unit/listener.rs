@@ -466,6 +466,135 @@ fn later_packets_need_an_issued_connection_id() {
     assert_eq!(count(&f.shared.counters.accepted), 0);
 }
 
+/// quinn hands every packet of a datagram to the connection of the first one, so
+/// the filter has to look at all of them.
+#[test]
+fn every_packet_of_a_datagram_is_checked() {
+    let f = fixture();
+    let issued = f.shared.cid.issue([1, 2, 3, 4]);
+    let made_up = [9u8; 8];
+    let handshake = long_header(0xe0, BUD_VERSION, &issued, &[], false);
+    let joined = |tail: &[u8]| [handshake.as_slice(), tail].concat();
+    let mut short = vec![0x40];
+    short.extend_from_slice(&issued);
+    short.extend_from_slice(&[0u8; 40]);
+
+    // What a client really coalesces.
+    assert!(admit(&f, &joined(&handshake)));
+    assert!(admit(&f, &joined(&short)));
+    assert!(admit(
+        &f,
+        &[
+            long_header(0xc0, BUD_VERSION, &issued, &[], false),
+            handshake.clone(),
+            short.clone()
+        ]
+        .concat()
+    ));
+
+    // A packet of the Retry type behind a good one (quinn would end the handshake
+    // with an error it answers).
+    assert!(!admit(
+        &f,
+        &joined(&long_header(0xf0, BUD_VERSION, &issued, &[], false))
+    ));
+    // Another version, an id this server never issued, a source id, a token.
+    assert!(!admit(
+        &f,
+        &joined(&long_header(0xe0, 1, &issued, &[], false))
+    ));
+    assert!(!admit(
+        &f,
+        &joined(&long_header(0xe0, 0, &issued, &[], false))
+    ));
+    assert!(!admit(
+        &f,
+        &joined(&long_header(0xe0, BUD_VERSION, &made_up, &[], false))
+    ));
+    assert!(!admit(
+        &f,
+        &joined(&long_header(0xe0, BUD_VERSION, &issued, &[1], false))
+    ));
+    assert!(!admit(
+        &f,
+        &joined(&long_header(0xc0, BUD_VERSION, &issued, &[], true))
+    ));
+    // 0-RTT without a verified first flight.
+    assert!(!admit(
+        &f,
+        &joined(&long_header(0xd0, BUD_VERSION, &[7u8; 16], &[], false))
+    ));
+    // A 1-RTT packet for an id this server never issued.
+    let mut foreign = short.clone();
+    foreign[1..9].copy_from_slice(&made_up);
+    assert!(!admit(&f, &joined(&foreign)));
+    // A long header without the fixed bit, a cut off packet, stray bytes.
+    assert!(!admit(
+        &f,
+        &joined(&long_header(0xa0, BUD_VERSION, &issued, &[], false))
+    ));
+    assert!(!admit(&f, &joined(&handshake[..handshake.len() - 1])));
+    assert!(!admit(&f, &joined(&[0])));
+    // The same holds behind a 1-RTT packet's long-header company in third place.
+    assert!(!admit(
+        &f,
+        &[
+            handshake.clone(),
+            handshake.clone(),
+            long_header(0xf0, BUD_VERSION, &issued, &[], false)
+        ]
+        .concat()
+    ));
+}
+
+/// A first flight brings its 0-RTT packets in the same datagram, before the flight is
+/// on record; anything else behind it turns the whole datagram away, and the flight
+/// is then not recorded.
+#[test]
+fn a_first_flight_with_company() {
+    let f = fixture();
+    let dcid: [u8; 16] = crypto::random_array();
+    let message = message1(&f, &f.user, unix_now(), 1, &payload(b"hello"));
+    let flight = first_flight(&f, &dcid, &message);
+    let with = |tail: &[u8]| [flight.as_slice(), tail].concat();
+    let issued = f.shared.cid.issue([1, 2, 3, 4]);
+
+    // A packet of the Retry type, 0-RTT for another connection, another version.
+    for tail in [
+        long_header(0xf0, BUD_VERSION, &dcid, &[], false),
+        long_header(0xd0, BUD_VERSION, &[7u8; 16], &[], false),
+        long_header(0xd0, 1, &dcid, &[], false),
+        long_header(0xd0, BUD_VERSION, &dcid, &[1], false),
+        vec![0u8; 20],
+    ] {
+        assert!(!admit(&f, &with(&tail)));
+    }
+    assert_eq!(count(&f.shared.counters.accepted), 0);
+    assert_eq!(f.shared.cache.len(), 0);
+
+    // Its own 0-RTT packets, also two of them.
+    let zero_rtt = long_header(0xd0, BUD_VERSION, &dcid, &[], false);
+    assert!(admit(
+        &f,
+        &with(&[zero_rtt.clone(), zero_rtt.clone()].concat())
+    ));
+    assert_eq!(count(&f.shared.counters.accepted), 1);
+    assert_eq!(f.shared.cache.len(), 1);
+    // A retransmission in the same company, and now that the flight is on record
+    // the 0-RTT packets also pass on their own and behind later packets.
+    assert!(admit(&f, &with(&zero_rtt)));
+    assert!(admit(&f, &zero_rtt));
+    assert!(admit(
+        &f,
+        &[
+            long_header(0xc0, BUD_VERSION, &issued, &[], false),
+            zero_rtt.clone()
+        ]
+        .concat()
+    ));
+    assert_eq!(count(&f.shared.counters.accepted), 1);
+}
+
 #[test]
 fn user_table() {
     let key = UserKey::generate();

@@ -276,6 +276,15 @@ impl<D: Dialer + 'static> BudServer<D> {
                 "recv_rate: the lowest rate is 0.525 Mbit/s (65536 bytes per second)",
             ));
         }
+        if config.hop_ports.is_some() && config.listen.port == 0 {
+            // Port 0 asks the system for any port; next to a port set there is no
+            // such thing, and the set would be extended by a port nobody chose.
+            return Err(Error::Config(
+                "hop_ports needs a listening port other than 0",
+            ));
+        }
+        // Now rather than when the first listener is bound.
+        crate::listener::build_user_table(config.users.clone())?;
         if config.listen_ports().len() > MAX_LISTEN_PORTS {
             return Err(Error::Config(
                 "more than 1024 listening ports; for a larger set listen on one port and \
@@ -297,9 +306,9 @@ impl<D: Dialer + 'static> BudServer<D> {
     /// Replaces the set of users, for this server's listeners and for future ones.
     /// Established connections are not affected.
     pub fn update_users(&self, users: Vec<BudUser>) -> Result<()> {
-        if users.is_empty() {
-            return Err(Error::MissingUsers);
-        }
+        // Checked before any listener gets them: without a listener nothing else
+        // would, until the next one is bound.
+        crate::listener::build_user_table(users.clone())?;
         let mut listeners = self
             .inner
             .listeners
@@ -567,11 +576,18 @@ impl<D: Dialer + 'static> BudServer<D> {
             };
 
         let endpoint = Endpoint::new(destination.address.to_string(), destination.port);
-        let dialled = with_optional_timeout(
-            config.dial_timeout,
-            self.inner.dialer.connect_tcp_metered(&context, &endpoint),
-        )
-        .await;
+        let dialled = tokio::select! {
+            dialled = with_optional_timeout(
+                config.dial_timeout,
+                self.inner.dialer.connect_tcp_metered(&context, &endpoint),
+            ) => dialled,
+            // The client gave the stream up, or the connection is gone: nobody waits
+            // for this destination any more.
+            _ = send.stopped() => {
+                let _ = recv.stop(crate::stream::STREAM_ABORTED.into());
+                return;
+            }
+        };
         let remote = match dialled {
             Ok(remote) => remote,
             Err(error) => {
@@ -614,6 +630,7 @@ impl<D: Dialer + 'static> BudServer<D> {
             total.datagrams_received += stats.datagrams_received;
             total.datagrams_dropped += stats.datagrams_dropped;
             total.datagrams_unmaskable += stats.datagrams_unmaskable;
+            total.receive_errors += stats.receive_errors;
             total.flights_accepted += stats.flights_accepted;
             total.flights_malformed += stats.flights_malformed;
             total.flights_stale += stats.flights_stale;
@@ -980,56 +997,30 @@ impl<D: Dialer + 'static> UdpRelay<D> {
         last_active: Arc<AtomicU64>,
         mut closed: watch::Receiver<bool>,
     ) {
-        let mut buffer = vec![0u8; 65_535];
         let mut datagrams = Vec::new();
         // Whether the session still owns this socket when the loop is left.
         let mut orphaned = false;
         'receive: loop {
-            let received = tokio::select! {
-                received = socket.recv_from(&mut buffer) => received,
+            let readable = tokio::select! {
+                readable = socket.readable() => readable,
                 _ = closed.changed() => break,
                 _ = self.connection.closed() => break,
             };
-            let (len, source) = match received {
-                Ok(received) => received,
-                Err(error) if is_transient(&error) => continue,
-                Err(_) => {
-                    orphaned = true;
-                    break;
-                }
-            };
-            let Some(max_datagram) = self.connection.max_datagram_size() else {
+            if readable.is_err() {
+                orphaned = true;
                 break;
-            };
-            last_active.store(self.now_ms(), Ordering::Relaxed);
-            self.dialer.record_udp(&self.context, 0, len as u64);
-            let key = FlowKey {
-                session: session_id,
-                dest: Destination::from(canonical_address(source)),
-            };
-            // The whole packet or nothing: a part of a fragmented one is of no use.
-            if !self.budget.admits(&self.connection, len) {
-                self.counters.count_congested();
-                continue;
             }
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .mux
-                .encode(
-                    &key,
-                    &buffer[..len],
-                    Direction::Down,
-                    max_datagram,
-                    Instant::now(),
-                    &mut datagrams,
-                );
-            for datagram in datagrams.drain(..) {
-                match self.connection.send_datagram(datagram) {
-                    Ok(()) => {}
-                    Err(quinn::SendDatagramError::ConnectionLost(_)) => break 'receive,
-                    // The path MTU shrank under this packet: the next one is cut to it.
-                    Err(_) => break,
+            // A few packets per turn, so that one busy socket does not keep the
+            // thread from the others.
+            for _ in 0..RECEIVE_BATCH {
+                match self.receive_one(session_id, &socket, &last_active, &mut datagrams) {
+                    Received::Relayed => {}
+                    Received::Nothing => break,
+                    Received::ConnectionLost => break 'receive,
+                    Received::SocketFailed => {
+                        orphaned = true;
+                        break 'receive;
+                    }
                 }
             }
         }
@@ -1045,6 +1036,73 @@ impl<D: Dialer + 'static> UdpRelay<D> {
                 }
             }
         }
+    }
+
+    /// Reads one packet from an outbound socket, if there is one, and queues it for
+    /// the client.
+    ///
+    /// A packet can be 64 KiB long and nearly none is, so the buffer it is read into
+    /// belongs to the thread, not to the socket: a session costs no memory while
+    /// nothing arrives for it. Everything between the read and the queueing happens
+    /// without waiting, which is what lets the buffer be shared.
+    fn receive_one(
+        &self,
+        session_id: u64,
+        socket: &UdpSocket,
+        last_active: &AtomicU64,
+        datagrams: &mut Vec<Bytes>,
+    ) -> Received {
+        RELAY_BUFFER.with_borrow_mut(|buffer| {
+            let (len, source) = match socket.try_recv_from(buffer) {
+                Ok(received) => received,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Received::Nothing;
+                }
+                // What a UDP socket reports about an earlier packet: read on.
+                Err(error) if is_transient(&error) => return Received::Relayed,
+                Err(_) => return Received::SocketFailed,
+            };
+            let Some(max_datagram) = self.connection.max_datagram_size() else {
+                return Received::ConnectionLost;
+            };
+            last_active.store(self.now_ms(), Ordering::Relaxed);
+            let key = FlowKey {
+                session: session_id,
+                dest: Destination::from(canonical_address(source)),
+            };
+            // The whole packet or nothing: a part of a fragmented one is of no use.
+            if !self.budget.admits(&self.connection, len) {
+                self.counters.count_congested();
+                return Received::Relayed;
+            }
+            // Counted once it is on its way to the client, not when it is dropped
+            // here.
+            self.dialer.record_udp(&self.context, 0, len as u64);
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mux
+                .encode(
+                    &key,
+                    &buffer[..len],
+                    Direction::Down,
+                    max_datagram,
+                    Instant::now(),
+                    datagrams,
+                );
+            for datagram in datagrams.drain(..) {
+                match self.connection.send_datagram(datagram) {
+                    Ok(()) => {}
+                    Err(quinn::SendDatagramError::ConnectionLost(_)) => {
+                        return Received::ConnectionLost;
+                    }
+                    // The path MTU shrank under this packet: the next one is cut to it.
+                    Err(_) => break,
+                }
+            }
+            datagrams.clear();
+            Received::Relayed
+        })
     }
 
     /// Drops sessions and flows that were idle for too long.
@@ -1081,6 +1139,27 @@ impl<D: Dialer + 'static> UdpRelay<D> {
 enum Step {
     Send(Arc<UdpSocket>, SocketAddr, Bytes),
     Resolve(FlowKey, Bytes),
+}
+
+/// What became of one read from an outbound UDP socket.
+enum Received {
+    /// A packet was read and dealt with; there may be more.
+    Relayed,
+    /// Nothing is waiting.
+    Nothing,
+    /// The connection to the client is gone.
+    ConnectionLost,
+    /// The socket is of no use any more.
+    SocketFailed,
+}
+
+/// Packets read from one outbound UDP socket before the others get the thread.
+const RECEIVE_BATCH: usize = 32;
+
+thread_local! {
+    /// Where relayed UDP packets are read into; see [`UdpRelay::receive_one`].
+    static RELAY_BUFFER: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(vec![0u8; 65_535]);
 }
 
 fn is_transient(error: &io::Error) -> bool {

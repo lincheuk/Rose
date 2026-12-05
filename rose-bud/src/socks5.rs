@@ -211,7 +211,9 @@ async fn associate(client: BudClient, mut control: TcpStream) -> Result<()> {
     reply(&mut control, REPLY_OK, socket.local_addr()?).await?;
 
     let (sender, mut receiver) = client.udp_session().split();
-    // The application's address is learnt from its first packet.
+    // The application's address is learnt from its first packet and stays: whatever
+    // else sends to this port from the same host afterwards gets nothing of what
+    // comes back for the application.
     let application = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
 
     let uplink = {
@@ -232,7 +234,14 @@ async fn associate(client: BudClient, mut control: TcpStream) -> Result<()> {
                 let Ok((destination, payload)) = decode_socks5_destination(&packet[3..]) else {
                     continue;
                 };
-                *application.lock().unwrap_or_else(|e| e.into_inner()) = Some(from);
+                {
+                    let mut application = application.lock().unwrap_or_else(|e| e.into_inner());
+                    match *application {
+                        None => *application = Some(from),
+                        Some(known) if known != from => continue,
+                        Some(_) => {}
+                    }
+                }
                 match sender.send_to(payload, &destination).await {
                     Ok(()) => {}
                     // The tunnel is down; the next packet opens a new one.

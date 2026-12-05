@@ -173,6 +173,10 @@ pub struct BudStats {
     /// Outgoing datagrams discarded because they were too short to mask. Always zero
     /// unless the packet padding logic is broken.
     pub datagrams_unmaskable: u64,
+    /// Reads from a UDP socket that failed with an error other than "nothing to
+    /// read". The socket is read again; a number that keeps growing says that one of
+    /// the sockets is broken.
+    pub receive_errors: u64,
     /// First flights that passed every check and were handed to QUIC.
     pub flights_accepted: u64,
     /// First flights rejected because the Initial packet did not decrypt or parse.
@@ -213,7 +217,7 @@ struct FilterCounters {
 
 type UserTable = HashMap<[u8; UID_LEN], Arc<BudUser>>;
 
-fn build_user_table(users: Vec<BudUser>) -> Result<UserTable> {
+pub(crate) fn build_user_table(users: Vec<BudUser>) -> Result<UserTable> {
     if users.is_empty() {
         return Err(Error::MissingUsers);
     }
@@ -360,38 +364,95 @@ impl ServerShared {
     }
 }
 
+impl ServerShared {
+    /// Whether a 1-RTT packet is addressed to a connection id this server issued:
+    /// byte 0, then the 8-byte connection id.
+    fn admit_short(&self, packet: &[u8]) -> bool {
+        packet
+            .get(1..1 + SERVER_CID_LEN)
+            .is_some_and(|cid| self.cid.is_issued(cid))
+    }
+
+    /// The rules for a long-header packet other than the Initial packet of a first
+    /// flight, which [`ServerShared::admit_first_flight`] judges.
+    fn admit_long(&self, header: &LongHeader<'_>) -> bool {
+        // Any other version would make quinn answer with Version Negotiation.
+        // Clients have no connection id of their own, so the source id is empty
+        // in everything they send.
+        if header.version != BUD_VERSION || !header.scid.is_empty() {
+            return false;
+        }
+        match header.ty {
+            // Later packets of a handshake, addressed to an id this server issued.
+            LongType::Initial | LongType::Handshake => {
+                header.token_len == 0 && self.cid.is_issued(header.dcid)
+            }
+            // 0-RTT data following a first flight that was verified.
+            LongType::ZeroRtt => <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
+                .is_ok_and(|dcid| self.cache.dcid_live(&dcid)),
+            // Clients never send Retry.
+            LongType::Retry => false,
+        }
+    }
+
+    /// The packets behind the first one of a datagram. quinn hands them to the
+    /// connection of the first packet whatever they are addressed to, and a
+    /// connection reacts to some packets that no client sends (a packet of the Retry
+    /// type ends a handshake with an error that is answered), so each of them has to
+    /// be one this server would also take at the start of a datagram. A new first
+    /// flight is not: quinn creates connections from the first packet only. `flight`
+    /// is the connection id of the first flight the datagram began with, if it began
+    /// with one: its 0-RTT packets come in the same datagram, before the flight is on
+    /// record.
+    fn admit_rest(&self, mut rest: &[u8], flight: Option<&[u8]>) -> bool {
+        while let Some(first) = rest.first() {
+            if first & 0x80 == 0 {
+                // A 1-RTT packet has no length: it is the rest of the datagram.
+                return self.admit_short(rest);
+            }
+            let Some(header) = LongHeader::parse(rest) else {
+                return false;
+            };
+            let of_flight = header.ty == LongType::ZeroRtt
+                && flight == Some(header.dcid)
+                && header.version == BUD_VERSION
+                && header.scid.is_empty();
+            if !of_flight && !self.admit_long(&header) {
+                return false;
+            }
+            rest = &rest[header.packet_len..];
+        }
+        true
+    }
+}
+
 impl Admission for ServerShared {
     fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
         match shape {
-            // 1-RTT packets: byte 0, then the 8-byte connection id.
-            Shape::Short => self.cid.is_issued(&datagram[1..1 + SERVER_CID_LEN]),
+            Shape::Short => self.admit_short(datagram),
             Shape::Long => {
                 let Some(header) = LongHeader::parse(datagram) else {
                     return false;
                 };
-                // Any other version would make quinn answer with Version Negotiation.
-                // Clients have no connection id of their own, so the source id is empty
-                // in everything they send.
-                if header.version != BUD_VERSION || !header.scid.is_empty() {
-                    return false;
-                }
                 match header.ty {
                     // quinn creates connections from Initial packets only; a closed
                     // listener lets none through.
                     LongType::Initial if self.closed.load(Ordering::Acquire) => false,
                     // A new connection attempt: a client-chosen 16-byte connection id.
-                    LongType::Initial if header.dcid.len() == INITIAL_DCID_LEN => {
-                        self.admit_first_flight(datagram, &header, remote)
+                    LongType::Initial
+                        if header.dcid.len() == INITIAL_DCID_LEN
+                            && header.version == BUD_VERSION
+                            && header.scid.is_empty() =>
+                    {
+                        // What follows is looked at first: a first flight that is let
+                        // through is recorded, and must then reach quinn.
+                        self.admit_rest(&datagram[header.packet_len..], Some(header.dcid))
+                            && self.admit_first_flight(datagram, &header, remote)
                     }
-                    // Later packets of a handshake, addressed to an id this server issued.
-                    LongType::Initial | LongType::Handshake => {
-                        header.token_len == 0 && self.cid.is_issued(header.dcid)
+                    _ => {
+                        self.admit_long(&header)
+                            && self.admit_rest(&datagram[header.packet_len..], None)
                     }
-                    // 0-RTT data following a first flight that was verified.
-                    LongType::ZeroRtt => <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
-                        .is_ok_and(|dcid| self.cache.dcid_live(&dcid)),
-                    // Clients never send Retry.
-                    LongType::Retry => false,
                 }
             }
         }
@@ -644,6 +705,7 @@ impl BudListener {
             datagrams_received: socket.received.load(Ordering::Relaxed),
             datagrams_dropped: socket.dropped.load(Ordering::Relaxed),
             datagrams_unmaskable: socket.unmaskable.load(Ordering::Relaxed),
+            receive_errors: socket.receive_errors.load(Ordering::Relaxed),
             flights_accepted: filter.accepted.load(Ordering::Relaxed),
             flights_malformed: filter.malformed.load(Ordering::Relaxed),
             flights_stale: filter.stale.load(Ordering::Relaxed),

@@ -111,15 +111,35 @@ impl Admission for ClientAdmission {
         }
         match shape {
             Shape::Short => true,
-            Shape::Long => LongHeader::parse(datagram).is_some_and(|header| {
-                header.version == BUD_VERSION
-                    // Retry is not part of this protocol version.
-                    && header.ty != LongType::Retry
-                    // The client's connection id is zero-length.
-                    && header.dcid.is_empty()
-                    && !(header.ty == LongType::Initial
-                        && self.outcome.peer_finished.load(Ordering::Acquire))
-            }),
+            Shape::Long => {
+                // Every packet of the datagram, not the first one only: quinn hands
+                // the others to the connection as well, and a connection reacts to
+                // packets a Bud server never sends (a Version Negotiation packet ends
+                // a handshake that has authenticated nothing yet).
+                let mut rest = datagram;
+                while let Some(first) = rest.first() {
+                    if first & 0x80 == 0 {
+                        // A 1-RTT packet is the rest of the datagram.
+                        break;
+                    }
+                    let Some(header) = LongHeader::parse(rest) else {
+                        return false;
+                    };
+                    let known = header.version == BUD_VERSION
+                        // A server sends neither 0-RTT packets nor, in this protocol
+                        // version, Retry.
+                        && matches!(header.ty, LongType::Initial | LongType::Handshake)
+                        // The client's connection id is zero-length.
+                        && header.dcid.is_empty()
+                        && !(header.ty == LongType::Initial
+                            && self.outcome.peer_finished.load(Ordering::Acquire));
+                    if !known {
+                        return false;
+                    }
+                    rest = &rest[header.packet_len..];
+                }
+                true
+            }
         }
     }
 }
@@ -383,6 +403,11 @@ impl BudConnecting {
         self.hop.as_ref()
     }
 
+    /// What the handshake has brought so far.
+    pub(crate) fn outcome(&self) -> &Arc<ClientOutcome> {
+        &self.outcome
+    }
+
     /// Counters of the port hopping, for a client with a port set.
     pub fn hop_stats(&self) -> Option<HopStats> {
         self.hop.as_ref().map(|hop| hop.stats())
@@ -470,3 +495,7 @@ impl fmt::Debug for BudConnection {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/connector.rs"]
+mod tests;

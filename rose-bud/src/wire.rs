@@ -34,7 +34,9 @@ impl<'a> LongHeader<'a> {
     /// well-formed long header or the packet does not fit in the datagram.
     pub(crate) fn parse(datagram: &'a [u8]) -> Option<Self> {
         let first = *datagram.first()?;
-        if first & 0x80 == 0 {
+        // The fixed bit as well: neither end offers to do without it, and quinn drops
+        // what comes without it only after the filter has made up its mind.
+        if first & 0xc0 != 0xc0 {
             return None;
         }
         let ty = match (first >> 4) & 0x03 {

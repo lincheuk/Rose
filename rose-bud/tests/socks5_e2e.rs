@@ -679,7 +679,7 @@ async fn a_port_list_runs_a_server_and_a_hopping_client() {
     args[3] = format!("127.0.0.1:{}", list(&relay.front));
     args.extend(["--hop-interval".to_string(), "5".to_string()]);
     let hopping = Process::start(env!("CARGO_BIN_EXE_bud-client"), &args).await;
-    // 5 means 4 to 6 seconds on a port: 14 seconds hold at least two changes.
+    // 5 means 5 to 6 seconds on a port (5 is the lowest): 14 seconds hold at least two changes.
     let started = std::time::Instant::now();
     let mut seed = 2;
     while started.elapsed() < Duration::from_secs(14) {

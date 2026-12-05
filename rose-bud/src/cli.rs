@@ -119,7 +119,7 @@ const MIN_HOP_INTERVAL: f64 = 5.0;
 
 /// Parses `--hop-interval`: `SECONDS` (20 % either way), `MIN-MAX` or `off`.
 fn parse_hop_interval(text: &str) -> Result<Option<(Duration, Duration)>, String> {
-    if text == "off" {
+    if text.eq_ignore_ascii_case("off") {
         return Ok(None);
     }
     let seconds = |part: &str| -> Result<f64, String> {
@@ -170,12 +170,21 @@ fn parse_hop_silence(text: &str) -> Result<Duration, String> {
 
 /// Parses a rate in Mbit/s into bytes per second. Zero stands for "not set"; anything
 /// else below the lowest rate Brutal paces at is refused.
+/// The highest rate an option takes, in Mbit/s: far above any path, far below where
+/// the number stops fitting what carries it.
+const MAX_RATE_MBPS: f64 = 1_000_000.0;
+
 fn parse_rate(text: &str) -> Result<u64, String> {
     let mbps: f64 = text
         .parse()
         .map_err(|_| format!("{text}: expected a rate in Mbit/s"))?;
     if !(mbps.is_finite() && mbps >= 0.0) {
         return Err(format!("{text}: expected a rate in Mbit/s"));
+    }
+    if mbps > MAX_RATE_MBPS {
+        return Err(format!(
+            "{text}: the highest rate is {MAX_RATE_MBPS} Mbit/s"
+        ));
     }
     let rate = (mbps * 125_000.0) as u64;
     if mbps > 0.0 && rate < MIN_BRUTAL_RATE {
@@ -278,7 +287,7 @@ fn parse_client_options(
             "--no-zero-rtt" => zero_rtt = false,
             "--fast-open" => socks.fast_open = true,
             "--cipher" => {
-                cipher = Some(match value()?.as_str() {
+                cipher = Some(match value()?.to_ascii_lowercase().as_str() {
                     "aes" => BudCipher::Aes128Gcm,
                     "chacha" => BudCipher::ChaCha20Poly1305,
                     other => return Err(format!("{other}: cipher must be aes or chacha")),
@@ -433,7 +442,8 @@ pub async fn run_client(name: &str, options: ClientOptions) -> Result<(), String
         .await
         .map_err(|e| format!("{}: {e}", options.listen))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
-    eprintln!("{name}: SOCKS5 listening on {local}");
+    // Not `eprintln!`, which panics when stderr is closed.
+    let _ = writeln!(std::io::stderr(), "{name}: SOCKS5 listening on {local}");
     report_failures(name, &client);
     serve_socks5(client, listener, options.socks)
         .await

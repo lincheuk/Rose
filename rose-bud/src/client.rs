@@ -13,10 +13,12 @@ use crate::protocol::{
     encode_tcp_request, random_padding,
 };
 use crate::quic::{LossGate, QuicPolicy};
+use crate::session::ClientOutcome;
 use crate::stream::{BudStream, KeepAlive};
 use crate::udp::{Direction, FlowKey, Mux, UdpCounters, UdpStats};
 use crate::{BudCipher, BudTransport, Error, Result, ServerPublicKey, UserKey};
 use bytes::Bytes;
+use quinn::VarInt;
 use rose_core::{Address, Destination, Endpoint};
 use std::collections::HashMap;
 use std::fmt;
@@ -219,8 +221,8 @@ pub struct TunnelFailure {
     pub timed_out: bool,
     /// The error, as text.
     pub reason: String,
-    /// How many ports of the server the attempt sent to: 1 unless the client has a
-    /// port set, 0 when nothing was sent.
+    /// How many ports of the server the attempt sent to, or the connection in its
+    /// time: 1 unless the client has a port set, 0 when nothing was sent.
     pub ports: u32,
     /// The connection was established and broke later, by an error of the transport
     /// or because the server went silent; everything it carried ended with it. `false`
@@ -294,12 +296,12 @@ impl Shared {
     }
 
     /// Records a connection that broke after its handshake had completed.
-    fn lost(&self, server: SocketAddr, error: &quinn::ConnectionError) {
+    fn lost(&self, server: SocketAddr, reason: String, ports: u32) {
         self.failures.send_replace(Some(TunnelFailure {
             server: Some(server),
             timed_out: false,
-            reason: error.to_string(),
-            ports: 1,
+            reason,
+            ports,
             lost: true,
         }));
     }
@@ -334,9 +336,57 @@ struct Tunnel {
     hop: Option<Arc<HopShared>>,
     /// After how long without an acknowledgement the port in use is left.
     hop_silence: Option<Duration>,
+    /// What the handshake has brought so far, as the QUIC connection sees it.
+    outcome: Arc<ClientOutcome>,
+    /// The watchdog gave the connection up because the server stopped answering.
+    silent: AtomicBool,
+    /// The end of the connection has been reported.
+    lost_reported: AtomicBool,
 }
 
 impl Tunnel {
+    /// Whether the QUIC connection itself still is in its handshake. The phase follows
+    /// a moment later; what depends on which side of the handshake a stream was
+    /// opened on asks here.
+    fn quic_handshaking(&self) -> bool {
+        !self.outcome.peer_finished.load(Ordering::Acquire)
+    }
+
+    /// How many ports of the server the connection has sent to.
+    fn ports_used(&self) -> u32 {
+        self.hop.as_ref().map_or(1, |hop| {
+            u32::try_from(hop.generation() + 1).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// Reports the end of an established connection, once. A tunnel that this side
+    /// closed, or that the server closed in good order, needs no word. One that broke
+    /// does: its streams end with it, and without a report nothing says why. Called
+    /// when the connection ended and when the handshake is recorded as complete,
+    /// whichever comes last.
+    fn report_lost(&self, shared: &Shared) {
+        let Some(reason) = self.connection.close_reason() else {
+            return;
+        };
+        if !matches!(*self.phase.borrow(), Phase::Established { .. }) {
+            return;
+        }
+        let reason = if self.silent.load(Ordering::Acquire) {
+            // The watchdog closed the connection, which reads as closed by this side.
+            "the server stopped answering".to_owned()
+        } else if matches!(
+            reason,
+            quinn::ConnectionError::LocallyClosed | quinn::ConnectionError::ApplicationClosed(_)
+        ) {
+            return;
+        } else {
+            reason.to_string()
+        };
+        if !self.lost_reported.swap(true, Ordering::AcqRel) {
+            shared.lost(self.connection.remote_address(), reason, self.ports_used());
+        }
+    }
+
     fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
@@ -398,6 +448,7 @@ impl Tunnel {
                     let policy = quic.unwrap_or(settings.quic);
                     this.block_quic
                         .store(policy == QuicPolicy::Block, Ordering::Release);
+                    let udp = settings.udp;
                     let _ = this.settings.set(settings);
                     shared_.established(this.server_addr);
                     let zero_rtt_accepted = connection.zero_rtt_accepted;
@@ -408,7 +459,8 @@ impl Tunnel {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take();
-                    if !zero_rtt_accepted {
+                    // Not to a server that relays no UDP: it has just said so.
+                    if !zero_rtt_accepted && udp {
                         for datagram in early.into_iter().flatten() {
                             let _ = this.connection.send_datagram(datagram);
                         }
@@ -420,6 +472,9 @@ impl Tunnel {
                     }
                     this.phase
                         .send_replace(Phase::Established { zero_rtt_accepted });
+                    // A connection that ended in the meantime was not reported by its
+                    // death notice: for that one the handshake was still running.
+                    this.report_lost(&shared_);
                     // The watchdog, loss measurement for the `auto` policy, housekeeping.
                     tokio::spawn(this.maintain(policy, dead_peer_timeout));
                 }
@@ -431,10 +486,7 @@ impl Tunnel {
                         .take();
                     // A connection with a port set went over a port more for every
                     // change.
-                    let ports = this.hop.as_ref().map_or(1, |hop| {
-                        u32::try_from(hop.generation() + 1).unwrap_or(u32::MAX)
-                    });
-                    shared_.failed(Some(this.server_addr), &error, ports);
+                    shared_.failed(Some(this.server_addr), &error, this.ports_used());
                     this.phase.send_replace(Phase::Failed(match error {
                         Error::Connection(reason) => Some(reason),
                         _ => None,
@@ -454,21 +506,44 @@ impl Tunnel {
         // Death notice, so that the next request opens a new tunnel.
         let (this, shared_) = (self.clone(), shared.clone());
         tokio::spawn(async move {
-            let reason = this.connection.closed().await;
+            this.connection.closed().await;
             this.dead.store(true, Ordering::Release);
             this.release_endpoint();
-            // A tunnel that this side closed, or that the server closed in good order,
-            // needs no word. One that broke does: its streams end with it, and without
-            // a report nothing says why.
-            if !matches!(
-                reason,
-                quinn::ConnectionError::LocallyClosed
-                    | quinn::ConnectionError::ApplicationClosed(_)
-            ) && matches!(*this.phase.borrow(), Phase::Established { .. })
-            {
-                shared_.lost(this.connection.remote_address(), &reason);
-            }
+            this.report_lost(&shared_);
         });
+
+        // The acknowledgement rule of a connection with a port set, for as long as
+        // the handshake runs; `maintain` keeps it from then on. A first port that
+        // carries the first flight to the server and nothing back, or that stops
+        // carrying the client's packets once the server has answered, is left like
+        // any other.
+        if let Some((hop, silence)) = self.hop.clone().zip(self.hop_silence) {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let asked_now = |this: &Tunnel| asked(&this.connection.stats());
+                let mut acks = AckWatch::new(hop.generation(), hop.acked(), asked_now(&this));
+                let mut tick = tokio::time::interval(hop_tick(silence));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    if !this.is_handshaking() || this.connection.close_reason().is_some() {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let leave = acks.check(
+                        hop.generation(),
+                        hop.acked(),
+                        asked_now(&this),
+                        now,
+                        silence,
+                    );
+                    if let Some(generation) = leave {
+                        // The next retransmission of the handshake goes to another port.
+                        hop.request_leave(generation);
+                    }
+                }
+            });
+        }
     }
 
     fn release_endpoint(&self) {
@@ -493,7 +568,7 @@ impl Tunnel {
         });
         let hop = self.hop.as_ref().zip(self.hop_silence);
         let mut watch = hop.map(|(hop, silence)| {
-            period = period.min(HOP_TICK.min(silence / 4).max(Duration::from_millis(10)));
+            period = period.min(hop_tick(silence));
             (
                 AckWatch::new(hop.generation(), hop.acked(), asked(&stats)),
                 ProbeWatch::new(asked(&stats), Instant::now()),
@@ -514,6 +589,7 @@ impl Tunnel {
                 && watchdog.silent_for(asked(&stats), stats.udp_rx.datagrams, now) >= timeout
             {
                 // The death notice task does the rest.
+                self.silent.store(true, Ordering::Release);
                 self.kill();
                 return;
             }
@@ -631,6 +707,11 @@ fn asked(stats: &quinn::ConnectionStats) -> u64 {
 
 /// How often the acknowledgement rule of a connection with a port set looks.
 const HOP_TICK: Duration = Duration::from_millis(100);
+
+/// How often the acknowledgement rule looks when a port is left after `silence`.
+fn hop_tick(silence: Duration) -> Duration {
+    HOP_TICK.min(silence / 4).max(Duration::from_millis(10))
+}
 
 /// A connection with a port set that received relay data sends a probe when it sent
 /// nothing that asks for an acknowledgement for a time drawn from this range.
@@ -981,6 +1062,9 @@ impl Inner {
             early_datagrams: Mutex::new(Some(Vec::new())),
             hop: connecting.hop().cloned(),
             hop_silence: config.hop.as_ref().and_then(|hop| hop.silence),
+            outcome: connecting.outcome().clone(),
+            silent: AtomicBool::new(false),
+            lost_reported: AtomicBool::new(false),
             connecting: Mutex::new(Some(connecting)),
         }))
     }
@@ -1078,8 +1162,8 @@ impl BudClient {
                 };
                 // Asked before the stream is opened: a stream that is opened while the
                 // handshake runs is lost when the server refuses the first flight.
-                let mut early = tunnel.is_handshaking();
-                let (send, recv) = if early {
+                let mut early = tunnel.quic_handshaking();
+                let (mut send, mut recv) = if early {
                     // Before the handshake ends a connection has the streams of the
                     // fixed early parameters only. The server's own limit arrives
                     // with the handshake, and the QUIC library does not wake a
@@ -1097,6 +1181,18 @@ impl BudClient {
                 } else {
                     tunnel.connection.open_bi().await?
                 };
+                if early && !tunnel.quic_handshaking() {
+                    // The handshake ended while the stream was being opened, and
+                    // nothing tells on which side of that it was. Taken for a stream
+                    // of the first flight, an ordinary stream would carry the request
+                    // and then, after a refused first flight, see it repeated on a
+                    // second one. So this one is given up unused, and the one opened
+                    // now is an ordinary one for certain.
+                    let _ = send.reset(VarInt::from_u32(crate::stream::STREAM_ABORTED));
+                    let _ = recv.stop(VarInt::from_u32(crate::stream::STREAM_ABORTED));
+                    (send, recv) = tunnel.connection.open_bi().await?;
+                    early = false;
+                }
                 let client: KeepAlive = self.inner.clone();
                 let mut stream = if early {
                     let (stream, replay) = BudStream::early(send, recv, Some(client));

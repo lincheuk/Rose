@@ -71,6 +71,11 @@ fn initial_header() {
     let header = LongHeader::parse(&coalesced).unwrap();
     assert_eq!(header.packet_len, packet.len());
 
+    // QUIC v1 sets the second bit of every long header (the fixed bit).
+    for first in [0x80u8, 0x90, 0xa0, 0xb0] {
+        assert!(LongHeader::parse(&long(first, 0x4275_6401, &dcid, &[], Some(b""), 50)).is_none());
+    }
+
     let with_token = long(0xc0, 1, &[2u8; 8], &[3u8; 5], Some(b"token"), 40);
     let header = LongHeader::parse(&with_token).unwrap();
     assert_eq!(header.token_len, 5);

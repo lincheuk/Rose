@@ -309,3 +309,36 @@ fn the_round_trip_time_is_probed_again_after_ten_seconds() {
     path.run(Duration::from_secs(5));
     assert!(path.goodput(Duration::from_secs(5)) > 0.85 * 2_500_000.0);
 }
+
+/// The states alone, without a path: what ProbeRTT returns to.
+fn probe_rtt_from_startup(lossy_round: bool) -> Mode {
+    let start = Instant::now();
+    let mut bbr = Bbr::new(start, MTU);
+    assert_eq!(bbr.mode, Mode::Startup);
+    bbr.update_min_rtt(start, Duration::from_millis(50));
+    // The minimum expires while the search for the bandwidth is still on.
+    let now = start + MIN_RTT_WINDOW;
+    bbr.update_min_rtt(now, Duration::from_millis(50));
+    assert_eq!(bbr.mode, Mode::ProbeRtt);
+    if lossy_round {
+        // A round that lost three packets in ten ends the search.
+        (bbr.round_acked, bbr.round_lost) = (70 * PACKET, 30 * PACKET);
+    } else {
+        (bbr.round_acked, bbr.round_lost) = (100 * PACKET, 0);
+    }
+    bbr.end_round();
+    assert_eq!(bbr.filled, lossy_round);
+    assert_eq!(bbr.mode, Mode::ProbeRtt, "ProbeRTT ends by its own rule");
+    bbr.advance(now, 0, false);
+    let done = bbr.probe_rtt_done.expect("the window is at its minimum");
+    bbr.advance(done, 0, true);
+    bbr.mode
+}
+
+#[test]
+fn a_search_that_ended_during_probe_rtt_is_not_taken_up_again() {
+    // Nothing would end it a second time, and the window would keep the gain of
+    // the search for as long as the connection lives.
+    assert_eq!(probe_rtt_from_startup(true), Mode::ProbeBw);
+    assert_eq!(probe_rtt_from_startup(false), Mode::Startup);
+}

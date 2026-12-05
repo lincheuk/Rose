@@ -415,15 +415,22 @@ bytes of the same length. For someone who does, the mask is transparent.
 
 ## 8. What a server accepts
 
-A server unmasks every received datagram and then applies the rules below to its first
-QUIC packet. A datagram that does not pass is dropped: no reply of any kind is sent, and
-nothing is logged to the peer. Only datagrams that pass are processed as QUIC.
+A server unmasks every received datagram and then applies the rules below to every
+QUIC packet in it, not to the first one only: a QUIC endpoint hands all packets of a
+datagram to the connection of the first, and a connection reacts to some packets no
+client sends. A datagram in which any packet does not pass is dropped as a whole: no
+reply of any kind is sent, and nothing is logged to the peer. Only datagrams that pass
+are processed as QUIC. Bytes behind the last packet that are not a packet fail the
+rules like any other packet.
 
 1. **Short header.** The 8 bytes after the first byte MUST be a connection id the
    server recognises as its own.
-2. **Long header.** The header MUST parse; the version MUST be `0x42756401`; the source
+2. **Long header.** The header MUST parse, with the second bit of its first byte set
+   (the fixed bit of QUIC version 1); the version MUST be `0x42756401`; the source
    connection id MUST be empty. Then, by packet type:
-   * *Initial with a 16-byte destination connection id*: a first flight, section 8.1.
+   * *Initial with a 16-byte destination connection id*, as the first packet of a
+     datagram: a first flight, section 8.1. Behind another packet it is dropped: an
+     endpoint creates connections from the first packet only.
    * *Initial or Handshake with another destination connection id*: the token (for
      Initial) MUST be empty and the destination id MUST be one the server issued.
    * *0-RTT*: the destination connection id MUST be the 16-byte id of a verified first
@@ -463,15 +470,24 @@ In order; any failure drops the datagram:
 Steps 1 to 4 need no public-key operation. Step 2 fails for everybody who does not
 know `S_pub`.
 
-The remaining part of the datagram (normally a 0-RTT packet) is processed after the
-Initial packet, by the 0-RTT rule above.
+The remaining part of the datagram (normally a 0-RTT packet) is checked before step 1,
+so that a flight is only recorded when the whole datagram reaches QUIC: every packet
+in it MUST pass section 8, where a 0-RTT packet with the destination connection id of
+this flight, version `0x42756401` and no source connection id passes although the
+flight is not on record yet.
 
 ### 8.2 What a client accepts
 
 A client drops every datagram whose source address is not the server's IP address, or
 whose source port is not the server's port or, for a client with a port set (section
-8.3), one of the ports of that set, and long-header packets whose version is not `0x42756401`, whose type is Retry, or
-whose destination connection id is not empty.
+8.3), one of the ports of that set. It also drops every datagram that contains, in first place
+or behind other packets, a long-header packet that does not parse or lacks the fixed
+bit, whose version is not `0x42756401`, whose type is neither Initial nor Handshake (a
+server sends no 0-RTT packets and, in this version, no Retry), or whose destination
+connection id is not empty. A short-header packet ends the check: it is the rest of
+the datagram. The check covers all packets because a Version Negotiation packet
+(version 0) behind a harmless one would otherwise end a handshake that has not
+authenticated anything yet.
 
 A client is as silent as a server towards anything that is not its connection:
 
@@ -626,7 +642,18 @@ than the amplification limit of section 8 allows.
   the deployment holds such ids and the mask key. A user who can send datagrams with
   another client's source address can therefore make the server answer that client
   from another port of the set, until the client's next datagram; reading the path is
-  not needed. A client behind an address mapping that only admits ports it sent to
+  not needed. No key is needed either by somebody who reads the path: a recorded
+  datagram of the client, sent again unchanged to another port of the set with the
+  client's source address, passes section 8 as well (the mask does not cover the
+  port, and the connection only finds the duplicate after the reply port was noted).
+  The same holds in the other direction for the datagram rule of section 8.3: a
+  recorded datagram of the server, sent again with the source port the client
+  currently uses, counts as an answer from that port, so somebody who blocks a port
+  and can also send with the server's address can keep a client on it for as long as
+  the acknowledgement rule does not apply (a client that sends nothing that must be
+  acknowledged). The acknowledgement rule itself rests on authenticated packets and
+  cannot be fooled this way. Binding the note of the reply port, and the datagram
+  rule, to packets that decrypted and were new is not part of this version. A client behind an address mapping that only admits ports it sent to
   then hears nothing until it sends again: its next acknowledgement, the probe of
   section 15.2 after a second or so, or its keep-alive. Each such move also makes
   the server send a few packets past its congestion window, at most every 250 ms.
@@ -813,8 +840,8 @@ Deviations from the design document:
   the port of an upload was blocked, and for 3.2 to 3.7 seconds when that of a
   download was (1.2 to 1.4 seconds if only the direction towards the server was
   blocked), with one change of port each time (`tests/hopping.rs`).
-  IPv4-mapped addresses are not unmapped: a client that reaches an IPv4 server
-  through a dual-stack socket is not recognised as answered.
+  IPv4-mapped addresses are unmapped before they are compared, so a client that
+  reaches an IPv4 server through a dual-stack socket recognises its answers.
 
 Implementation notes that matter when changing the QUIC library (quinn-proto 0.11.19):
 
@@ -871,8 +898,8 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   the bytes in flight: the same wrapper answers `u64::MAX` until `on_sent` was called
   twice, to let the first packets out after a change of port (a window that large also
   switches the library's pacer off for those packets). The server keeps, per client address, the socket it last heard from
-  (65 536 entries by default, the oldest makes room, an entry lapses after the idle
-  timeout; `BudStats::reply_ports_evicted`); a client whose entry is gone is answered
+  (65 536 entries by default; when the table is full the sixteenth of it that was
+  heard longest ago makes room; an entry lapses after the idle timeout; `BudStats::reply_ports_evicted`); a client whose entry is gone is answered
   from the first port until it sends again. A listener reads its ports in turn, at
   most 16 batches from one before the next, and reports to the library the smallest
   segmentation limit of its sockets. The tests in `tests/hopping.rs` MUST be re-run
@@ -1318,7 +1345,8 @@ a declared rate at the link's, 5 of 12 downloads ended that way after 18 to 22
 seconds with 16 MiB per stream, none of 30 with 8 MiB. (The count of pieces grows
 with what waits behind a hole, not only with the holes: pieces that were merged once
 are not merged again with what later fills the holes between them.) Windows set by hand
-(`--receive-window`, the fields of `BudTransport`) are used as given; whoever raises
+(`--receive-window`, or the fields of `BudTransport` with
+`cap_windows_for_declared_rates` switched off) are used as given; whoever raises
 them towards a Brutal sender should declare a rate the path carries. A sender that
 answers loss (BBR, Cubic) was not seen to get there: 12 downloads with BBR at 10 and
 15 % random loss, six with each pair of windows, all completed.
@@ -1340,6 +1368,16 @@ A configured rate below 65 536 bytes per second (0.525 Mbit/s) is refused. A rat
 below that which arrives from the peer, or a user's limit below it, is paced at
 65 536.
 
+**Acknowledgement threshold.** An endpoint MAY ask its peer to acknowledge only every
+n-th packet that asks for an acknowledgement (`ack_threshold`, 1 to 100; not set by
+default). It does so with the ACK_FREQUENCY frame of the QUIC acknowledgement
+frequency extension, which the QUIC library sends to a peer that announced
+`min_ack_delay` in its transport parameters; a peer that did not announce it is not
+asked and acknowledges as before. Nothing else in this document depends on it. The
+controllers above see acknowledgements in larger steps with it: the measurements of
+`bench/RESULTS.md` were made with 10, and nothing above that was measured with BBR,
+whose window allows only a few packets beyond what one round trip delivers.
+
 ## 18. Proxy layer constants
 
 | Name | Value |
@@ -1354,7 +1392,7 @@ below that which arrives from the peer, or a user's limit below it, is paced at
 | probe of a client with a port set | when data arrived and it asked for no acknowledgement for 1 to 1.5 s |
 | packets sent at once after a change of port | 2 to 3, at most once in 250 ms per connection |
 | FlowAck repetition | at most once per 20 ms and flow |
-| FlowReset limit | burst 16, 20 per second, 100 ms per flow |
+| FlowReset limit | burst 16, 20 per second, 100 ms per flow (the last 18 resets are remembered, which is all the limit lets through in 100 ms) |
 | flow identifier reuse | not before 5 s without use |
 | fragments per message | 2 to 255 |
 | reassembly | 5 s, 64 messages, 4 MiB |

@@ -121,8 +121,9 @@ socks = "127.0.0.1:${socks_port}"
 # own, 8 MB and 20 MB. With the declared rate at the link rate and a
 # round-trip time of 150 ms these windows, not Brutal, limit what Hysteria
 # offers: it stays just below the declared rate even under random loss,
-# where Brutal's formula asks for more. Bud's windows are 16 MB and 128 MB;
-# to compare the two Brutal senders on equal terms run this adapter with
+# where Brutal's formula asks for more. Bud uses the same 8 MB and 20 MB
+# towards a declared rate and 16 MB and 128 MB otherwise; to see Hysteria
+# with the larger pair run this adapter with
 #   --var hy_stream_window=16777216 --var hy_conn_window=134217728
 vars = { fast_open = "false", hy_stream_window = "8388608", hy_conn_window = "20971520" }
 
@@ -381,7 +382,7 @@ cmd = [
 ready = "tcp:127.0.0.1:${socks_port}"
 
 [adapter.bud-bbr]
-description = "Rose bud inbound + bud-client, BBR (quinn, experimental upstream) in both directions"
+description = "Rose bud inbound + bud-client, Bud's own BBR in both directions"
 requires = ["rose", "bud-client"]
 lazy = true
 socks = "127.0.0.1:${socks_port}"
@@ -422,7 +423,7 @@ cmd = [
 ready = "tcp:127.0.0.1:${socks_port}"
 
 [adapter.bud-brutal]
-description = "Rose bud inbound + bud-client, Brutal approximation: client declares the bottleneck rate in both directions"
+description = "Rose bud inbound + bud-client, Brutal with its exact pacer: client declares the bottleneck rate in both directions"
 requires = ["rose", "bud-client"]
 lazy = true
 socks = "127.0.0.1:${socks_port}"

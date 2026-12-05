@@ -237,6 +237,12 @@ impl BudTransport {
         if !self.mtu_discovery {
             transport.mtu_discovery_config(None);
         }
+        if self
+            .ack_eliciting_threshold
+            .is_some_and(|threshold| !(1..=MAX_ACK_THRESHOLD).contains(&threshold))
+        {
+            return Err(Error::Config("ack_eliciting_threshold must be 1 to 100"));
+        }
         if let Some(threshold) = self.ack_eliciting_threshold {
             let mut frequency = AckFrequencyConfig::default();
             frequency.ack_eliciting_threshold(VarInt::from_u32(threshold));
@@ -293,7 +299,11 @@ impl fmt::Debug for BudTransport {
 }
 
 /// QUIC variable-length integer encoding (RFC 9000 section 16).
+///
+/// The encoding holds 62 bits. A larger value is written as the largest one: the only
+/// numbers of that size here are rates, where both mean "more than any path carries".
 pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) {
+    let value = value.min(MAX_VARINT);
     if value < 1 << 6 {
         out.push(value as u8);
     } else if value < 1 << 14 {
@@ -304,6 +314,9 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) {
         out.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
     }
 }
+
+/// The largest value a QUIC variable-length integer holds.
+pub(crate) const MAX_VARINT: u64 = (1 << 62) - 1;
 
 /// Decodes a QUIC variable-length integer, returning the value and its encoded length.
 pub(crate) fn get_varint(buf: &[u8]) -> Option<(u64, usize)> {

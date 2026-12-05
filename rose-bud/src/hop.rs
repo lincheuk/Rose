@@ -254,6 +254,9 @@ pub(crate) struct Hop {
     third_at: Option<Instant>,
     /// A port left as dead whose successor has not answered yet.
     pending_avoid: Option<u16>,
+    /// The port in use answered before: the list of ports to pass over has nothing
+    /// more to learn from its answers.
+    answered_before: bool,
     established: Arc<ClientOutcome>,
     memory: Arc<HopMemory>,
 }
@@ -305,6 +308,7 @@ impl Hop {
             unanswered: 0,
             third_at: None,
             pending_avoid: None,
+            answered_before: false,
             established,
             memory,
         };
@@ -343,10 +347,15 @@ impl Hop {
             self.third_at = None;
             // The port before this one is only taken for dead now that this one
             // answers: during an outage of the whole path every port looks dead.
-            if let Some(port) = self.pending_avoid.take() {
-                self.memory.avoid(ip, port, now + AVOID_TIME);
+            // Once per port: this runs for nearly every datagram of a busy
+            // connection, and the list is shared.
+            if !self.answered_before {
+                self.answered_before = true;
+                if let Some(port) = self.pending_avoid.take() {
+                    self.memory.avoid(ip, port, now + AVOID_TIME);
+                }
+                self.memory.forgive(ip, self.current());
             }
-            self.memory.forgive(ip, self.current());
         }
         let leave = self.shared.leave.swap(0, Ordering::Relaxed);
         if leave == self.shared.generation() + 1 {
@@ -410,6 +419,7 @@ impl Hop {
         if candidates.is_empty() {
             return false;
         }
+        self.answered_before = false;
         let next = candidates[rng(candidates.len() as u32) as usize];
         self.shared.current.store(next, Ordering::Relaxed);
         self.shared.generation.fetch_add(1, Ordering::Relaxed);

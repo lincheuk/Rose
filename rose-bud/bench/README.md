@@ -555,11 +555,10 @@ files in the run's log directory when adding one.
 
 Notes on the Bud adapters:
 
-- `bud-bbr` is quinn's BBR, which its authors mark experimental. In the
-  recorded runs it put about twice the link rate on a 100 Mbit/s bottleneck
-  and had 47 to 48 % of its packets tail-dropped (`!oversend`). Its goodput
-  must not be quoted without the drop column next to it, and it is not an
-  equivalent of Hysteria's BBR.
+- `bud-bbr` is Bud's own BBR (`rose-bud/src/bbr.rs`), not the one that comes
+  with quinn. In the recorded runs 0.0 to 1.6 % of its packets were
+  tail-dropped on a 100 Mbit/s bottleneck (`RESULTS.md`). It is still not
+  Hysteria's BBR: quote the drop column next to its goodput.
 - `bud-brutal` paces its rate as Hysteria's Brutal does (section 17 of
   `rose-bud/PROTOCOL.md` lists what remains different);
   `hy2-official-brutal` is its like-for-like counterpart, not
@@ -913,10 +912,10 @@ on the per-datagram overhead.
   nothing there that goodput would show. Read goodput together with the
   tail-drop share and the bytes-sent-per-payload-byte tables printed next to
   it, and with the `compete` part of the matrix, where a second flow has to
-  live on the same link. In the recorded runs `bud-bbr` reached 89.8 Mbit/s
-  of goodput at 0 % loss while sending 178 Mbit/s into the 100 Mbit/s link
-  with 47.8 % of its packets tail-dropped (46.6 % at 2 % loss); the other
-  senders were between 0 and 2.6 %.
+  live on the same link. (With quinn's BBR, which `bud-bbr` used before it
+  got a controller of its own, an early run reached 89.8 Mbit/s of goodput
+  while sending 178 Mbit/s into the 100 Mbit/s link, with 47.8 % of its
+  packets tail-dropped: goodput alone showed nothing of it.)
 - **Userspace timing and stalls.** The emulator runs on the same virtual
   machine as everything else. Typical delivery is within tens of
   microseconds of the deadline, but a forwarding thread is stalled for more
@@ -993,7 +992,8 @@ on the per-datagram overhead.
   (about 1 %): counters are read while data is in flight. Use the `overhead`
   test, and only rows it marks clean.
 - **Hysteria defaults.** Receive windows are left at Hysteria's defaults
-  (8 MB stream, 20 MB connection; Bud's are 16 MB and 128 MB). They are
+  (8 MB stream, 20 MB connection; Bud's are 16 MB and 128 MB, and 8 MB and
+  20 MB towards a peer that may send at a declared rate). They are
   part of what is compared wherever a Brutal sender is told a rate at or
   above what the path carries: at 100 Mbit/s declared on a 100 Mbit/s
   link, RTT 150 ms and 1 % loss, official Hysteria offered just under the

@@ -213,8 +213,6 @@ pub struct Bbr {
 
     // ProbeRTT.
     probe_rtt_done: Option<Instant>,
-    /// The mode ProbeRTT returns to.
-    resume: Mode,
 }
 
 impl Bbr {
@@ -245,7 +243,6 @@ impl Bbr {
             cycle_index: 0,
             cycle_stamp: now,
             probe_rtt_done: None,
-            resume: Mode::Startup,
         }
     }
 
@@ -382,11 +379,6 @@ impl Bbr {
             self.min_rtt_stamp = now;
         }
         if expired && self.mode != Mode::ProbeRtt {
-            self.resume = if self.filled {
-                Mode::ProbeBw
-            } else {
-                Mode::Startup
-            };
             self.mode = Mode::ProbeRtt;
             self.probe_rtt_done = None;
         }
@@ -409,7 +401,10 @@ impl Bbr {
             }
             if !self.filled {
                 self.filled = true;
-                self.mode = Mode::Drain;
+                // ProbeRTT is left by its own rule, to ProbeBW now.
+                if self.mode == Mode::Startup {
+                    self.mode = Mode::Drain;
+                }
             }
         } else if judged && lost <= QUIET_LOSS * total as f64 {
             self.slack_share = (self.slack_share + 1.0 / SLACK_RECOVERY_ROUNDS).min(1.0);
@@ -471,9 +466,12 @@ impl Bbr {
                     if now >= done && round_start {
                         self.min_rtt_stamp = now;
                         self.probe_rtt_done = None;
-                        match self.resume {
-                            Mode::Startup => self.mode = Mode::Startup,
-                            _ => self.enter_probe_bw(now),
+                        // Back to the search for the bandwidth only if it did not end
+                        // in the meantime: nothing would end it a second time.
+                        if self.filled {
+                            self.enter_probe_bw(now);
+                        } else {
+                            self.mode = Mode::Startup;
                         }
                     }
                 }

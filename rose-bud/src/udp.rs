@@ -57,6 +57,10 @@ const RESET_BURST: u32 = 16;
 const RESET_REFILL_INTERVAL: Duration = Duration::from_millis(50);
 /// A FlowReset for the same flow is not repeated within this time.
 const RESET_REPEAT: Duration = Duration::from_millis(100);
+/// How many recent FlowResets are remembered for that rule: the limiter lets
+/// through at most a burst and two refills within [`RESET_REPEAT`], so this many
+/// make the rule hold for every flow.
+const RESET_MEMORY: usize = RESET_BURST as usize + 2;
 /// Partially reassembled packets are dropped after this time.
 const REASSEMBLY_TTL: Duration = Duration::from_secs(5);
 /// Packets under reassembly at once.
@@ -368,7 +372,9 @@ pub(crate) struct Mux {
     reassembler: Reassembler,
     reset_tokens: u32,
     reset_refilled: Option<Instant>,
-    last_reset: Option<(u64, Instant)>,
+    /// The flows reset most recently, as a ring.
+    recent_resets: [Option<(u64, Instant)>; RESET_MEMORY],
+    next_reset: usize,
 }
 
 impl Mux {
@@ -383,7 +389,7 @@ impl Mux {
             quarantine: BinaryHeap::new(),
             next_id: 1,
             peer_table: u64::from(peer_table),
-            tx_capacity: (peer_table as usize).saturating_mul(4).max(4096),
+            tx_capacity: Self::tx_capacity(peer_table),
             next_packet_id: 0,
             last_pressure_sweep: None,
             rx: HashMap::new(),
@@ -391,7 +397,8 @@ impl Mux {
             reassembler: Reassembler::default(),
             reset_tokens: RESET_BURST,
             reset_refilled: None,
-            last_reset: None,
+            recent_resets: [None; RESET_MEMORY],
+            next_reset: 0,
         }
     }
 
@@ -400,10 +407,17 @@ impl Mux {
         self.counters.clone()
     }
 
+    /// How many datagrams may wait for the connection: four for every peer
+    /// the other side lets this side name, and never fewer than 4096.
+    fn tx_capacity(peer_table: u32) -> usize {
+        (peer_table as usize).saturating_mul(4).max(4096)
+    }
+
     /// Updates the peer's receive table size once it is known. Flows bound above the new
     /// size are unbound and fall back to the full form.
     pub(crate) fn set_peer_table(&mut self, peer_table: u32) {
         self.peer_table = u64::from(peer_table);
+        self.tx_capacity = Self::tx_capacity(peer_table);
         let over: Vec<u64> = self
             .tx_ids
             .keys()
@@ -724,9 +738,12 @@ impl Mux {
 
     /// Whether a FlowReset for `flow` may be sent now.
     fn may_reset(&mut self, flow: u64, now: Instant) -> bool {
-        if self.last_reset.is_some_and(|(last, at)| {
-            last == flow && now.saturating_duration_since(at) < RESET_REPEAT
-        }) {
+        if self
+            .recent_resets
+            .iter()
+            .flatten()
+            .any(|&(recent, at)| recent == flow && now.saturating_duration_since(at) < RESET_REPEAT)
+        {
             return false;
         }
         let refilled = self.reset_refilled.get_or_insert(now);
@@ -740,7 +757,8 @@ impl Mux {
             return false;
         }
         self.reset_tokens -= 1;
-        self.last_reset = Some((flow, now));
+        self.recent_resets[self.next_reset] = Some((flow, now));
+        self.next_reset = (self.next_reset + 1) % RESET_MEMORY;
         true
     }
 

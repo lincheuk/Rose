@@ -114,4 +114,19 @@ fn an_acknowledgement_threshold_builds() {
     transport.ack_eliciting_threshold = Some(10);
     assert!(transport.build().is_ok());
     assert!(format!("{transport:?}").contains("ack_eliciting_threshold: Some(10)"));
+    for (threshold, good) in [(0, false), (1, true), (100, true), (101, false)] {
+        transport.ack_eliciting_threshold = Some(threshold);
+        assert_eq!(transport.build().is_ok(), good, "{threshold}");
+    }
+}
+
+#[test]
+fn a_number_too_large_for_a_varint_is_written_as_the_largest() {
+    let mut out = Vec::new();
+    put_varint(&mut out, u64::MAX);
+    assert_eq!(out, [0xff; 8]);
+    assert_eq!(get_varint(&out), Some((MAX_VARINT, 8)));
+    out.clear();
+    put_varint(&mut out, MAX_VARINT + 1);
+    assert_eq!(get_varint(&out), Some((MAX_VARINT, 8)));
 }

@@ -55,10 +55,12 @@ async fn a_server_that_fell_silent_is_given_up() {
     config.keep_alive = Some((Duration::from_secs(1), Duration::from_secs(1)));
     config.dead_peer_timeout = Some(Duration::from_secs(2));
     let client = BudClient::new(config).expect("client");
+    let mut failures = client.failures();
     assert_eq!(
         round_trip(&client, &target.destination(), b"one").await,
         b"one"
     );
+    assert!(failures.borrow_and_update().is_none());
 
     // The path goes dark. A request made now gets no answer; it must fail when the
     // tunnel is given up, not hang until QUIC's idle timeout (180 s).
@@ -79,6 +81,15 @@ async fn a_server_that_fell_silent_is_given_up() {
         "given up after {waited:?}"
     );
     assert!(client.connection().is_none(), "the tunnel is still current");
+    // And it is reported as a connection that was there and broke.
+    within("the report", failures.changed())
+        .await
+        .expect("a report");
+    let failure = failures.borrow_and_update().clone().expect("a failure");
+    assert!(failure.lost && !failure.timed_out, "{failure:?}");
+    assert_eq!(failure.server, Some(relay.addr));
+    assert_eq!(failure.ports, 1);
+    assert!(failure.reason.contains("stopped answering"), "{failure:?}");
 
     // The path is back: the next request opens a new connection.
     cut.store(false, Ordering::SeqCst);

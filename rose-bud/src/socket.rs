@@ -40,15 +40,20 @@ pub(crate) struct SocketCounters {
     pub(crate) received: AtomicU64,
     /// Received datagrams dropped before quinn saw them.
     pub(crate) dropped: AtomicU64,
+    /// Reads that failed with an error other than "nothing to read".
+    pub(crate) receive_errors: AtomicU64,
 }
 
 thread_local! {
     /// Scratch space for masking outgoing batches (quinn lends the plaintext immutably).
     static SEND_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    /// The UDP socket whose send buffer the last `try_send` on this thread found full.
-    /// Only written by a [`BudSocket`] with several sockets; quinn asks the poller on
-    /// the same thread right after the refused send.
-    static BLOCKED: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The socket set and, in it, the UDP socket whose send buffer the last `try_send`
+    /// on this thread found full. Only written by a [`BudSocket`] with several sockets;
+    /// quinn asks the poller on the same thread right after the refused send. Not
+    /// every refused send is followed by that question (the endpoint's own datagrams
+    /// are not), so an entry can be left behind: a poller only takes the entry of its
+    /// own socket set.
+    static BLOCKED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
 /// One bound UDP socket.
@@ -132,6 +137,8 @@ pub(crate) struct ReplyPorts {
     map: RwLock<HashMap<SocketAddr, ReplyEntry>>,
     /// The connections to tell when their client is heard on another socket.
     paths: Mutex<HashMap<SocketAddr, Weak<PathKick>>>,
+    /// The size at which `paths` is next swept for connections that ended.
+    paths_sweep_at: AtomicUsize,
     /// Seconds without a datagram after which an entry may go.
     ttl: u32,
     capacity: usize,
@@ -153,6 +160,9 @@ pub(crate) const REPLY_PORTS_CAPACITY: usize = 65_536;
 /// The reply table is not swept for expired entries below this size.
 const REPLY_PORTS_MIN_SWEEP: usize = 1024;
 
+/// A full reply table makes room by this share of its entries, the oldest ones.
+const EVICTION_SHARE: usize = 16;
+
 /// The table of connections to kick is not swept for ended ones below this size.
 const PATHS_MIN_SWEEP: usize = 1024;
 
@@ -161,6 +171,7 @@ impl ReplyPorts {
         Self {
             map: RwLock::new(HashMap::new()),
             paths: Mutex::new(HashMap::new()),
+            paths_sweep_at: AtomicUsize::new(PATHS_MIN_SWEEP),
             ttl: ttl.as_secs().min(u64::from(u32::MAX)) as u32,
             capacity: capacity.max(1),
             sweep_at: AtomicUsize::new(REPLY_PORTS_MIN_SWEEP),
@@ -192,8 +203,12 @@ impl ReplyPorts {
     /// than before, for as long as somebody else holds `kick`.
     pub(crate) fn watch(&self, remote: SocketAddr, kick: &Arc<PathKick>) {
         let mut paths = self.paths.lock().unwrap();
-        if paths.len() >= PATHS_MIN_SWEEP && paths.len().is_power_of_two() {
+        if paths.len() >= self.paths_sweep_at.load(Ordering::Relaxed) {
             paths.retain(|_, kick| kick.strong_count() > 0);
+            // Twice what is left: a table that stays near one size is not swept for
+            // every connection.
+            self.paths_sweep_at
+                .store((paths.len() * 2).max(PATHS_MIN_SWEEP), Ordering::Relaxed);
         }
         paths.insert(Self::key(remote), Arc::downgrade(kick));
     }
@@ -255,14 +270,26 @@ impl ReplyPorts {
                     Ordering::Relaxed,
                 );
             }
-            // Full of clients that are still there: one of them goes. It gets its entry
-            // back with its next datagram, whereas a client that never got one would
-            // be answered from a port it does not listen to.
-            if map.len() >= self.capacity
-                && let Some(victim) = map.keys().next().copied()
-            {
-                map.remove(&victim);
-                self.evicted.fetch_add(1, Ordering::Relaxed);
+            // Full of clients that are still there: the ones heard longest ago go. A
+            // client that is still there gets its entry back with its next datagram,
+            // whereas a client that never got one would be answered from a port it
+            // does not listen to. A sixteenth of the table at once, so that a full
+            // table is not searched for every new client.
+            if map.len() >= self.capacity {
+                let mut seen: Vec<u32> = map
+                    .values()
+                    .map(|entry| entry.seen.load(Ordering::Relaxed))
+                    .collect();
+                let count = (seen.len() / EVICTION_SHARE).max(1);
+                let (_, cutoff, _) = seen.select_nth_unstable(count - 1);
+                let cutoff = *cutoff;
+                let mut left = count;
+                map.retain(|_, entry| {
+                    let goes = left > 0 && entry.seen.load(Ordering::Relaxed) <= cutoff;
+                    left -= usize::from(goes);
+                    !goes
+                });
+                self.evicted.fetch_add(count as u64, Ordering::Relaxed);
             }
         }
         let before = map.insert(
@@ -427,6 +454,11 @@ impl BudSocket {
         })
     }
 
+    /// What tells this socket set from every other one that exists at the same time.
+    fn id(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
     /// The number of UDP sockets.
     pub(crate) fn port_count(&self) -> usize {
         self.ports.len()
@@ -515,6 +547,21 @@ impl BudSocket {
     }
 }
 
+impl BudSocket {
+    /// A read failed with something else than "nothing to read". The error is not
+    /// passed on: quinn ends the whole endpoint for it, and what a UDP socket reports
+    /// while reading (a message about an earlier datagram, no memory for this one) is
+    /// over with the next read. The read is not repeated at once either, as quinn's
+    /// own socket does it: should the error stay, that loop would never leave this
+    /// call and take the thread with it. The driver is asked to come back instead,
+    /// after everything else that waits for the thread.
+    fn receive_failed(&self, cx: &mut Context) -> Poll<io::Result<usize>> {
+        self.counters.receive_errors.fetch_add(1, Ordering::Relaxed);
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
 impl fmt::Debug for BudSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BudSocket")
@@ -583,8 +630,11 @@ impl AsyncUdpSocket for BudSocket {
                 port.state.send((&port.io).into(), &masked)
             });
             if self.ports.len() > 1 {
-                if sent.is_err() {
-                    BLOCKED.set(Some(index));
+                if sent
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                {
+                    BLOCKED.set(Some((self.id(), index)));
                 }
                 self.gso
                     .fetch_min(port.state.max_gso_segments().max(1), Ordering::Relaxed);
@@ -609,8 +659,11 @@ impl AsyncUdpSocket for BudSocket {
         let Some(ready_ports) = &self.ready else {
             loop {
                 ready!(self.ports[0].io.poll_recv_ready(cx))?;
-                if let Ok(count) = self.recv_from(0, bufs, meta) {
-                    return Poll::Ready(Ok(count));
+                match self.recv_from(0, bufs, meta) {
+                    Ok(count) => return Poll::Ready(Ok(count)),
+                    // The readiness was stale and is cleared now: ask again.
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => return self.receive_failed(cx),
                 }
             }
         };
@@ -643,8 +696,10 @@ impl AsyncUdpSocket for BudSocket {
             // is empty keeps what queued up on the port a client just left ahead of
             // what it already sent to the next one.
             ready_ports.stay(index);
-            if let Ok(count) = self.recv_from(index, bufs, meta) {
-                return Poll::Ready(Ok(count));
+            match self.recv_from(index, bufs, meta) {
+                Ok(count) => return Poll::Ready(Ok(count)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return self.receive_failed(cx),
             }
         }
         Poll::Pending
@@ -730,11 +785,29 @@ impl UdpPoller for WritePoller {
                 let index = if socket.ports.len() == 1 {
                     0
                 } else {
-                    match BLOCKED.take() {
-                        Some(index) => index,
-                        None => return Poll::Ready(Ok(())),
+                    match BLOCKED.get() {
+                        Some((id, index)) if id == socket.id() => {
+                            BLOCKED.set(None);
+                            // An entry a set at the same place left before this one
+                            // existed can name a socket this one does not have.
+                            if index >= socket.ports.len() {
+                                return Poll::Ready(Ok(()));
+                            }
+                            index
+                        }
+                        _ => return Poll::Ready(Ok(())),
                     }
                 };
+                // Nearly always the socket is known to be writable, and that is
+                // answered without a future to wait with. The closure does nothing:
+                // `try_io` only runs it when the socket counts as writable.
+                if socket.ports[index]
+                    .io
+                    .try_io(Interest::WRITABLE, || Ok(()))
+                    .is_ok()
+                {
+                    return Poll::Ready(Ok(()));
+                }
                 let socket = socket.clone();
                 pending.insert(Box::pin(
                     async move { socket.ports[index].io.writable().await },

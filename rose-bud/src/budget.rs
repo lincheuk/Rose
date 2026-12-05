@@ -13,7 +13,7 @@
 //! instead.
 
 use crate::congestion::Brutal;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a queued datagram may have to wait at the current sending rate.
@@ -54,6 +54,11 @@ fn brutal_pacing_rate(connection: &quinn::Connection) -> Option<u64> {
     state.downcast_ref::<Brutal>().map(Brutal::pacing_rate)
 }
 
+/// Whether a connection was found to run Brutal: not looked at yet, yes, no.
+const KIND_UNKNOWN: u8 = 0;
+const KIND_BRUTAL: u8 = 1;
+const KIND_OTHER: u8 = 2;
+
 /// Decides whether a UDP payload may be queued on a connection; see the module
 /// documentation.
 pub(crate) struct DatagramBudget {
@@ -63,6 +68,10 @@ pub(crate) struct DatagramBudget {
     /// Milliseconds after `epoch`, plus one, at which `limit` was computed.
     refreshed: AtomicU64,
     limit: AtomicUsize,
+    /// One of the `KIND_*` values. A connection keeps the kind of controller it was
+    /// given, and asking means a copy of the controller's whole state: a connection
+    /// that does not run Brutal is asked once.
+    kind: AtomicU8,
 }
 
 impl DatagramBudget {
@@ -76,6 +85,7 @@ impl DatagramBudget {
             epoch: Instant::now(),
             refreshed: AtomicU64::new(0),
             limit: AtomicUsize::new(capacity),
+            kind: AtomicU8::new(KIND_UNKNOWN),
         }
     }
 
@@ -95,7 +105,19 @@ impl DatagramBudget {
             return self.limit.load(Ordering::Relaxed);
         }
         let max_datagram = connection.max_datagram_size().unwrap_or(1200);
-        let limit = match brutal_pacing_rate(connection) {
+        let brutal = if self.kind.load(Ordering::Relaxed) == KIND_OTHER {
+            None
+        } else {
+            let rate = brutal_pacing_rate(connection);
+            let kind = if rate.is_some() {
+                KIND_BRUTAL
+            } else {
+                KIND_OTHER
+            };
+            self.kind.store(kind, Ordering::Relaxed);
+            rate
+        };
+        let limit = match brutal {
             Some(rate) => rate_queue_limit(rate as f64, max_datagram, self.capacity),
             None => {
                 let path = connection.stats().path;

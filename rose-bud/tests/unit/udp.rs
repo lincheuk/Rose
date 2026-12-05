@@ -249,10 +249,21 @@ fn flow_resets_are_rate_limited() {
     // The same flow again right away: one reset only.
     let (_, replies) = deliver(&mut server, vec![compact(9), compact(9), compact(9)], start);
     assert_eq!(replies.len(), 1);
+    // Flows that take turns are each answered once, not every time.
+    let turns = vec![
+        compact(10),
+        compact(11),
+        compact(10),
+        compact(11),
+        compact(9),
+        compact(10),
+    ];
+    let (_, replies) = deliver(&mut server, turns, start + Duration::from_millis(10));
+    assert_eq!(replies.len(), 2);
     // A flood over many flows: the burst and no more.
     let flood: Vec<Bytes> = (100..200).map(compact).collect();
     let (_, replies) = deliver(&mut server, flood, start);
-    assert_eq!(replies.len() as u32, RESET_BURST - 1);
+    assert_eq!(replies.len() as u32, RESET_BURST - 3);
     // The limiter refills with time.
     let later = start + Duration::from_secs(1);
     let (_, replies) = deliver(&mut server, vec![compact(9)], later);

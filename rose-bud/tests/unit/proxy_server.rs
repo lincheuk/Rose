@@ -69,11 +69,39 @@ fn configuration_is_validated() {
     let mut config = BudServerConfig::new(listen.clone(), keys.clone(), vec![user.clone()]);
     config.response_padding = 4097;
     assert!(matches!(BudServer::new(config), Err(Error::Config(_))));
-    let server = BudServer::new(BudServerConfig::new(listen, keys, vec![user])).unwrap();
+    // The same user twice, at the start and later.
+    assert!(matches!(
+        BudServer::new(BudServerConfig::new(
+            listen.clone(),
+            keys.clone(),
+            vec![user.clone(), user.clone()]
+        )),
+        Err(Error::DuplicateUser)
+    ));
+    // A port set next to a port the system is to pick: no client could know the set.
+    let ports = crate::PortSet::parse("20000-20002").unwrap();
+    let config = BudServerConfig::new(listen.clone(), keys.clone(), vec![user.clone()])
+        .with_hop_ports(Some(ports.clone()));
+    assert!(matches!(BudServer::new(config), Err(Error::Config(_))));
+    let config = BudServerConfig::new(
+        Endpoint::new("127.0.0.1", 4433),
+        keys.clone(),
+        vec![user.clone()],
+    )
+    .with_hop_ports(Some(ports));
+    assert!(BudServer::new(config).is_ok());
+
+    let server = BudServer::new(BudServerConfig::new(listen, keys, vec![user.clone()])).unwrap();
     assert!(matches!(
         server.update_users(Vec::new()),
         Err(Error::MissingUsers)
     ));
+    // Also without a listener that would check.
+    assert!(matches!(
+        server.update_users(vec![user.clone(), user.clone()]),
+        Err(Error::DuplicateUser)
+    ));
+    assert!(server.update_users(vec![user]).is_ok());
 }
 
 #[test]

@@ -48,12 +48,21 @@ fn parse_endpoint(text: &str) -> Result<(Endpoint, Option<PortSet>), String> {
 
 /// Parses a rate in Mbit/s into bytes per second. Zero stands for "not set"; anything
 /// else below the lowest rate Brutal paces at is refused.
+/// The highest rate an option takes, in Mbit/s: far above any path, far below where
+/// the number stops fitting what carries it.
+const MAX_RATE_MBPS: f64 = 1_000_000.0;
+
 fn parse_rate(text: &str) -> Result<u64, String> {
     let mbps: f64 = text
         .parse()
         .map_err(|_| format!("{text}: expected a rate in Mbit/s"))?;
     if !(mbps.is_finite() && mbps >= 0.0) {
         return Err(format!("{text}: expected a rate in Mbit/s"));
+    }
+    if mbps > MAX_RATE_MBPS {
+        return Err(format!(
+            "{text}: the highest rate is {MAX_RATE_MBPS} Mbit/s"
+        ));
     }
     let rate = (mbps * 125_000.0) as u64;
     if mbps > 0.0 && rate < MIN_BRUTAL_RATE {
