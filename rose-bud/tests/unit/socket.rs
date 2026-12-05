@@ -1,5 +1,9 @@
 use super::*;
+use crate::congestion::{BrutalFactory, take_pacing_wake};
+use quinn::congestion::{Controller, ControllerFactory};
 use quinn::udp::EcnCodepoint;
+use std::sync::atomic::AtomicUsize;
+use std::task::{Wake, Waker};
 use std::time::Duration;
 
 /// Admits everything except datagrams whose second byte (unmasked) is `0xee`.
@@ -319,4 +323,218 @@ async fn receive_path_end_to_end() {
     assert!(receiver.may_fragment() == receiver.state.may_fragment());
     assert!(receiver.max_receive_segments() >= 1);
     assert!(format!("{receiver:?}").contains("BudSocket"));
+}
+
+/// Counts how often it is woken.
+#[derive(Default)]
+struct CountingWaker(AtomicUsize);
+
+impl Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl CountingWaker {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A Brutal controller at 100 kB/s whose bucket is empty: every packet it is told of
+/// asks for a wake-up 12 ms after the (paused) clock.
+fn empty_pacer() -> Box<dyn Controller> {
+    let now = tokio::time::Instant::now().into_std();
+    let mut controller = BrutalFactory::new(100_000).build(now, 1200);
+    for packet in 0..9 {
+        controller.on_sent(now, 1200, packet);
+    }
+    assert_eq!(take_pacing_wake(), None);
+    controller
+}
+
+/// What quinn does with a transmit of one packet: tells the controller, then asks the
+/// poller before it sends.
+fn transmit(
+    controller: &mut dyn Controller,
+    poller: &mut Pin<Box<WritePoller>>,
+    waker: &Arc<CountingWaker>,
+) -> Poll<io::Result<()>> {
+    controller.on_sent(tokio::time::Instant::now().into_std(), 1200, 0);
+    poll(poller, waker)
+}
+
+fn poll(poller: &mut Pin<Box<WritePoller>>, waker: &Arc<CountingWaker>) -> Poll<io::Result<()>> {
+    let waker = Waker::from(waker.clone());
+    poller
+        .as_mut()
+        .poll_writable(&mut Context::from_waker(&waker))
+}
+
+/// A poller on a socket that is known to be writable.
+async fn writable_poller() -> Pin<Box<WritePoller>> {
+    let (socket, _) = socket();
+    socket.io.writable().await.unwrap();
+    Box::pin(WritePoller {
+        socket,
+        pending: None,
+        pace: None,
+    })
+}
+
+fn millis(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+#[tokio::test(start_paused = true)]
+async fn poller_arms_the_posted_wake_up_and_still_reports_the_socket() {
+    let mut poller = writable_poller().await;
+    let waker = Arc::new(CountingWaker::default());
+    let mut controller = empty_pacer();
+    let start = tokio::time::Instant::now();
+
+    // The transmit that empties the bucket is not held back: the socket is writable
+    // and the poller says so.
+    assert!(matches!(
+        transmit(&mut *controller, &mut poller, &waker),
+        Poll::Ready(Ok(()))
+    ));
+    // The wake-up was collected and the timer set for it.
+    assert_eq!(take_pacing_wake(), None);
+    let sleep = poller.pace.as_ref().expect("a timer");
+    assert_eq!(sleep.deadline(), start + millis(12));
+    assert_eq!(controller.window(), 1);
+
+    // Nothing wakes the connection before the time has come.
+    tokio::time::advance(millis(11)).await;
+    assert_eq!(waker.count(), 0);
+    assert_eq!(controller.window(), 1);
+    // Then it is woken, once, and finds the pacer's gate open.
+    tokio::time::advance(millis(2)).await;
+    assert_eq!(waker.count(), 1);
+    assert_eq!(controller.window(), 12_000);
+    tokio::time::advance(millis(50)).await;
+    assert_eq!(waker.count(), 1);
+
+    // The same through the trait object quinn holds.
+    let (socket, _) = socket();
+    socket.io.writable().await.unwrap();
+    let mut poller = socket.create_io_poller();
+    let waker = Arc::new(CountingWaker::default());
+    let mut controller = empty_pacer();
+    controller.on_sent(tokio::time::Instant::now().into_std(), 1200, 0);
+    let std_waker = Waker::from(waker.clone());
+    let polled = poller
+        .as_mut()
+        .poll_writable(&mut Context::from_waker(&std_waker));
+    assert!(matches!(polled, Poll::Ready(Ok(()))));
+    assert_eq!(take_pacing_wake(), None);
+    tokio::time::advance(millis(13)).await;
+    assert_eq!(waker.count(), 1);
+    assert!(format!("{poller:?}").contains("WritePoller"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn poller_without_a_post_does_not_touch_the_timer() {
+    let mut poller = writable_poller().await;
+    let waker = Arc::new(CountingWaker::default());
+
+    // A connection that is not paced never gets a timer.
+    for _ in 0..3 {
+        assert!(matches!(poll(&mut poller, &waker), Poll::Ready(Ok(()))));
+        assert!(poller.pace.is_none());
+    }
+    tokio::time::advance(millis(100)).await;
+    assert_eq!(waker.count(), 0);
+
+    // An armed timer stays as it is when the poller is asked again without a new
+    // wake-up: for a transmit the controller was not told of, or a second time for
+    // the same one after the socket was busy.
+    let mut controller = empty_pacer();
+    let start = tokio::time::Instant::now();
+    assert!(transmit(&mut *controller, &mut poller, &waker).is_ready());
+    tokio::time::advance(millis(5)).await;
+    let other = Arc::new(CountingWaker::default());
+    for _ in 0..3 {
+        assert!(matches!(poll(&mut poller, &other), Poll::Ready(Ok(()))));
+    }
+    assert_eq!(
+        poller.pace.as_ref().expect("a timer").deadline(),
+        start + millis(12)
+    );
+    tokio::time::advance(millis(8)).await;
+    // It wakes whoever armed it.
+    assert_eq!((waker.count(), other.count()), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_post_moves_the_timer() {
+    let mut poller = writable_poller().await;
+    let waker = Arc::new(CountingWaker::default());
+    let mut controller = empty_pacer();
+    let start = tokio::time::Instant::now();
+    assert!(transmit(&mut *controller, &mut poller, &waker).is_ready());
+    assert_eq!(
+        poller.pace.as_ref().expect("a timer").deadline(),
+        start + millis(12)
+    );
+
+    // 5 ms later a packet the pacer does not hold (a loss probe) takes what had
+    // accrued: the next packet is 12 ms away again.
+    tokio::time::advance(millis(5)).await;
+    assert!(transmit(&mut *controller, &mut poller, &waker).is_ready());
+    assert_eq!(
+        poller.pace.as_ref().expect("a timer").deadline(),
+        start + millis(17)
+    );
+    // The first time passes without a wake-up ...
+    tokio::time::advance(millis(8)).await;
+    assert_eq!(waker.count(), 0);
+    assert_eq!(controller.window(), 1);
+    // ... the second one wakes.
+    tokio::time::advance(millis(5)).await;
+    assert_eq!(waker.count(), 1);
+    assert_eq!(controller.window(), 12_000);
+
+    // A timer that has fired is armed again by the next wake-up.
+    assert!(transmit(&mut *controller, &mut poller, &waker).is_ready());
+    tokio::time::advance(millis(13)).await;
+    assert_eq!(waker.count(), 2);
+}
+
+/// A sleep that is polled when the task has used up its cooperative budget returns
+/// without having set its timer. The connection driver can get there: every event it
+/// takes from its queue costs one unit before it sends.
+#[tokio::test(start_paused = true)]
+async fn poller_arms_the_timer_with_the_task_budget_used_up() {
+    // In a task of its own: that is where the budget is certain to apply.
+    tokio::spawn(async {
+        let mut poller = writable_poller().await;
+        let waker = Arc::new(CountingWaker::default());
+        let mut controller = empty_pacer();
+        let start = tokio::time::Instant::now();
+
+        let mut units = 0;
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+            units += 1;
+            assert!(units < 10_000, "the task has no budget to use up");
+        }
+        // Whatever the poller answers for the socket now, the timer has to be set.
+        let _ = transmit(&mut *controller, &mut poller, &waker);
+        assert_eq!(take_pacing_wake(), None);
+        assert_eq!(
+            poller.pace.as_ref().expect("a timer").deadline(),
+            start + millis(12)
+        );
+        // Out of budget, the wait for the socket asked to be polled again; let that
+        // happen first.
+        tokio::task::yield_now().await;
+        let before = waker.count();
+        tokio::time::advance(millis(13)).await;
+        assert_eq!(waker.count(), before + 1, "the timer did not fire");
+        assert_eq!(controller.window(), 12_000);
+    })
+    .await
+    .expect("the test body");
 }

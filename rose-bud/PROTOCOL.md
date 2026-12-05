@@ -606,8 +606,9 @@ Not implemented in the proxy layer:
   (section 15.6): a flow that offers more than the tunnel sends loses its own excess
   and delays the other flows by at most the bound, but nothing gives a small flow
   precedence over a large one.
-* **Exact pacing for Brutal, and a guard against a rate that the path cannot carry.**
-  Section 17 describes what the controller does instead and where it is inaccurate.
+* **A guard against a Brutal rate that the path cannot carry.** Neither this
+  implementation nor the one Brutal comes from lowers the rate; section 17 says what
+  happens.
 * **Server-measured loss for the `auto` policy.** The client decides from the loss it
   measures on its own sending direction (section 16.2).
 * **An ICMP answer for blocked QUIC flows.** A blocked packet is dropped silently; the
@@ -668,9 +669,13 @@ Deviations from the design document:
 * **Flow identifiers in control messages.** FlowAck and FlowReset name the flow
   identifier in the place where other forms carry it; there is no separate control
   stream for them.
-* **Brutal.** The design asks for a pacing rate of `target / ack_rate`. The QUIC
-  library lets a controller set only a window, so Brutal is implemented as a window
-  (section 17).
+* **Brutal.** The design asks for a pacing rate of `target / ack_rate`, and that is
+  what is paced (section 17). What remains different from the implementation Brutal
+  comes from: the acknowledged fraction is computed in bytes, not in packets. No
+  packet that only acknowledges is sent while the pacer holds data back, and the
+  window has 25 ms of slack to make up for a peer that does the same. The window
+  never goes below ten packets. The lowest rate is 65 536 bytes per second. Brutal
+  connections send without segmentation offload.
 
 Implementation notes that matter when changing the QUIC library (quinn-proto 0.11.19):
 
@@ -703,6 +708,17 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   (`datagram_send_buffer_space`) is never the configured size, because the library
   counts its own bookkeeping against it. The bound of section 15.6 takes the size of
   the empty queue from a new connection.
+* Brutal's pacer (section 17) relies on (1) `Controller::window` being consulted
+  before each ack-eliciting datagram is built, (2) `Controller::on_sent` being called
+  once for every one-datagram transmit, and (3) `on_sent` being followed, in the same
+  call of the connection driver, by `UdpPoller::poll_writable` of the same connection
+  (quinn 0.11.12 `connection.rs`, `drive_transmit`). If (3) changes, the controller
+  notices its uncollected wake-ups and falls back to the window formula
+  `pacing rate * smoothed_rtt + 1 packet`; `BrutalHandle::is_paced` tells, and the
+  test `every_brutal_connection_stays_paced` in `tests/proxy_congestion.rs` holds the
+  library to it. The poller polls its timer outside tokio's cooperative budget.
+  `Endpoint::rebind` is not used; it would replace the poller and lose an armed
+  wake-up.
 * The server relies on the library never answering a first Initial packet once the
   rules of section 8 passed, on `ignore` being silent, and on duplicate packet numbers
   being discarded before any other processing. The tests in `tests/silence.rs`
@@ -1064,36 +1080,48 @@ acknowledgements are delayed. The first window is 32 packets.
 off:
 
 ```
-ack_rate = max(0.8, acked bytes / (acked bytes + lost bytes))   over the last 5 seconds
-window   = max(10 packets, R * smoothed_rtt / ack_rate + 1 packet)
+ack_rate    = max(0.8, acked bytes / (acked bytes + lost bytes))   over the last 5 seconds
+pacing rate = max(R, 65536) / ack_rate
+window      = max(10 packets, pacing rate * (2 * smoothed_rtt + 25 ms) + 1 packet)
 ```
 
-`ack_rate` is taken as 1 while fewer than 50 packets worth of bytes were acknowledged
-or lost in those 5 seconds. Before the first round-trip sample the window is 10
-packets. ECN marks are ignored. The window is the only output: the library derives
-its pacing from the window, and the controller does not correct for that. On a path
-with a round trip of 40 ms the tests measure 85 to 95 % of `R`.
+`ack_rate` is 1 while fewer than 50 packets were acknowledged or lost in those 5
+seconds. Before the first round-trip sample the window is 10 packets. ECN marks are
+ignored.
 
-The 10 packet minimum is the window whenever `R * smoothed_rtt / ack_rate` is below 9
-packets, and the rate is then not `R` but up to 10 packets per round trip. That is
-every path on which `R` is less than about 9 packets per round trip: 110 kB/s (0.9
-Mbit/s) at 100 ms, 550 kB/s at 20 ms, 11 MB/s at 1 ms. Brutal is not a rate limiter
-for low rates, and not one at all on a LAN or on loopback; a server-wide or per-user
-limit below that is not enforced.
+The pacing rate is what limits sending. The pacer is a token bucket of
+`max(4 ms at the pacing rate, 10 packets)` that starts full. Every datagram is charged
+when it is sent, and the bucket never goes below zero. No datagram that needs
+acknowledgement is built while less than one packet is left in the bucket (loss
+probes and path MTU probes excepted); the sender is woken when a packet's worth has
+accrued, not earlier than 1 ms after the last datagram. Datagrams are sent one per
+system call. The rate is held at any round-trip time, also on a LAN and on loopback.
+
+The window only bounds what is in flight when acknowledgements stop. While the pacer
+holds data back the sender's own acknowledgements wait with it, at most one packet
+time (22 ms at the lowest rate); the 25 ms in the window are there for a peer that
+does the same.
+
+A declared rate above what the path carries is not corrected: the sender loses the
+excess at the bottleneck, reads it as loss, and raises its pacing rate up to
+`R / 0.8`.
 
 The target rate:
 
 * Server: the receive rate in the client's hello, lowered to the server-wide limit
   and to the user's limit where those are set and smaller, and never more than
-  1 250 000 000 bytes per second (10 Gbit/s) whatever the client declares: a window
-  computed from more would switch off the library's pacing. The limits are caps, not
-  rates: a connection whose client declared no receive rate (0) is not sent to at a
+  1 250 000 000 bytes per second (10 Gbit/s) whatever the client declares. The
+  limits are caps, not rates: a connection whose client declared no receive rate (0) is not sent to at a
   limit, since a limit says what a connection may get and not what the path to that
   client carries. Such a connection uses BBR instead and is not rate limited at all.
   A server that has to hold every user to a rate needs something else than Brutal.
 * Client: its configured upload rate, lowered to the receive rate in the server's
   settings when that is non-zero and smaller. The settings arrive with message 2;
   the first flight is sent at the configured rate.
+
+A configured rate below 65 536 bytes per second (0.525 Mbit/s) is refused. A rate
+below that which arrives from the peer, or a user's limit below it, is paced at
+65 536.
 
 ## 18. Proxy layer constants
 
@@ -1128,4 +1156,7 @@ The target rate:
 | QUIC policy port | 443 |
 | `auto`: start, stop, minimum duration, sample | 2 %, 0.5 %, 300 s, 50 packets |
 | Brutal: history, minimum sample, lowest `ack_rate`, minimum window | 5 s, 50 packets, 0.8, 10 packets |
+| Brutal pacer: burst, shortest timer | max(4 ms, 10 packets), 1 ms |
+| Brutal: lowest rate | 65 536 B/s |
+| Brutal: window slack | 25 ms |
 | assumed stream credit before message 2 | 2097152 bytes |

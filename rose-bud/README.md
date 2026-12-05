@@ -21,7 +21,7 @@ Proxy layer:
 - **TCP relay** on QUIC streams: a request of a few bytes, then raw bytes; the first request of a connection rides in the first datagram, half-close and aborts map both ways, destinations are dialled through a `rose_core::Dialer` (policy, routing and per-user traffic accounting)
 - **UDP relay** in QUIC DATAGRAM frames: full-cone sessions, a one-byte header once a flow is established (flow identifiers with FlowAck / FlowReset), fragmentation for packets larger than a datagram, bounded tables everywhere
 - **QUIC inside the tunnel**: flows are recognised by their Initial packet (versions 1 and 2); the client can `block` QUIC to port 443 so that applications fall back to TCP, `tunnel` it, or decide by measured loss (`auto`); path MTU probes of the inner connection are not fragmented
-- **Congestion control** per side: BBR (the default; the crate's own, built for quinn's window-only controller interface), Cubic, or **Brutal** (a fixed rate with loss compensation; the server sends at the rate each client declares, capped per server and per user)
+- **Congestion control** per side: BBR (the default; the crate's own, built for quinn's window-only controller interface), Cubic, or **Brutal** (a fixed rate with loss compensation, paced as Hysteria 2 paces it; the server sends at the rate each client declares, capped per server and per user)
 - A client that notices a server that fell silent within seconds, tries the next address of a server name when one does not answer, and sends the requests of a refused first flight again by itself
 - A local SOCKS5 server (`CONNECT` and `UDP ASSOCIATE`) in front of the client
 
@@ -59,7 +59,7 @@ The fields of `BudServerConfig` and their defaults: `accept_zero_rtt` (true), `c
 
 The windows decide two things. A stream moves at most one stream window per round trip, so 16 MiB is about 670 Mbit/s at a round trip of 200 ms. And every stream whose reader stopped (a paused download on the client, a destination that does not take an upload on the server) holds up to one stream window of the connection window: with the defaults a connection carries on with seven such streams and comes to a halt for all streams with the eighth. The connection window is also the most memory one peer can make the other hold in stream data.
 
-`max_send_rate` and `BudUser::send_rate_limit` cap the rate a client declares; they apply to Brutal only, and a client that declares no rate is not limited by them (its connection runs BBR). Without them a declared rate still counts for at most 10 Gbit/s.
+`max_send_rate` and `BudUser::send_rate_limit` cap the rate a client declares; they apply to Brutal only, and a client that declares no rate is not limited by them (its connection runs BBR). Without them a declared rate still counts for at most 10 Gbit/s. Brutal paces its rate with a timer and holds it at any round-trip time, also on a LAN. The lowest rate is 65 536 bytes per second (0.525 Mbit/s): `BudClient::new` and `BudServer::new` refuse a configuration with a lower `up_rate`, `down_rate`, `max_send_rate` or `recv_rate` (0, where it means "none", stays allowed), and a lower rate that arrives from the peer or from a user's limit is paced at 65 536. Brutal connections send one datagram per system call, without segmentation offload.
 
 A busy server needs socket buffers to match: the crate asks the system for 8 MiB send and receive buffers on its UDP socket and gets what `net.core.rmem_max` and `net.core.wmem_max` allow (about 200 kB by default on Linux), so raise those two (`sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608`) on a server that carries more than a few tens of Mbit/s. The same goes for a client on a fast line.
 
@@ -134,7 +134,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 | `--server-key KEY` | the server's public key |
 | `--user-key KEY` / `--user-secret TEXT` | the user's key, or a high-entropy secret to derive it from |
 | `--congestion bbr\|cubic\|brutal` | congestion control of the upload direction (default `bbr`) |
-| `--up-mbps N`, `--down-mbps N` | line rates in Mbit/s: the Brutal upload rate (required for `brutal`), and the rate declared to the server for its Brutal |
+| `--up-mbps N`, `--down-mbps N` | line rates in Mbit/s, at least 0.525: the Brutal upload rate (required for `brutal`), and the rate declared to the server for its Brutal |
 | `--quic auto\|block\|tunnel` | QUIC to port 443 (default: the server's advice) |
 | `--no-zero-rtt` | send nothing before the handshake completed |
 | `--fast-open` | answer `CONNECT` before the server reported on the destination. The application's first bytes then leave without waiting for the server's response, which saves it one round trip per connection; a failed destination shows as a closed connection instead of a SOCKS5 error. (The bytes do not share the first datagram of a new tunnel with the handshake: the request has left by the time the application has read the reply.) |
@@ -142,7 +142,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 
 Names of controllers and policies are accepted in any case. `bud-client` keeps running when the server cannot be reached and says so on standard error, at most once every 10 s: with the address it tried and, when the server did not answer, what to check (the two keys, the clocks, UDP reachability). A `CONNECT` that gets no word from the server about its destination within 20 s is answered with a SOCKS5 failure, and an application that does not finish the SOCKS5 negotiation within 10 s is dropped.
 
-`bud-server` takes `--listen`, `--key`, `--user NAME:KEY` / `--user-secret NAME:TEXT` (repeatable), `--congestion` (default `bbr`), `--max-send-mbps` (a cap for `brutal`; 0 for none), `--recv-mbps`, `--quic-advice`, `--no-udp` and `--no-zero-rtt`. On SIGINT and SIGTERM it closes its connections before it ends, so that clients go to its successor with their next request instead of waiting for a server that is gone.
+`bud-server` takes `--listen`, `--key`, `--user NAME:KEY` / `--user-secret NAME:TEXT` (repeatable), `--congestion` (default `bbr`), `--max-send-mbps` (a cap for `brutal`; 0 for none), `--recv-mbps` (both at least 0.525), `--quic-advice`, `--no-udp` and `--no-zero-rtt`. On SIGINT and SIGTERM it closes its connections before it ends, so that clients go to its successor with their next request instead of waiting for a server that is gone.
 
 The command line of `bud-client` lives in `rose_bud::cli`, and the `rose` server binary exposes the same code as `rose bud keygen`, `rose bud pubkey` and `rose bud client ...`. In `rose`, the server side is an inbound of type `bud` in the JSON config (see the README of `rose-server`).
 
@@ -212,7 +212,7 @@ Unit tests live in `tests/unit/` (compiled into the library). The integration te
 
 ## Limitations
 
-Not implemented yet: the control stream (statistics, rate updates), the passthrough lane for inner QUIC, classified datagram scheduling, Retry under load, a persistent or shared replay cache, per-user replay cache quotas, traffic shaping profiles, port hopping, the h3 appearance. Brutal is window-based: it does not hold a rate below about nine packets per round trip (0.9 Mbit/s at 100 ms, everything on a LAN), and its caps only apply to clients that declare a rate. What a client sends in its first flight is held by the server until the client has proven that it is live, so a client that speaks first saves the handshake round trip but not the one after it. IPv6 is implemented but was never run. See section 12 of [`PROTOCOL.md`](PROTOCOL.md) for the complete list.
+Not implemented yet: the control stream (statistics, rate updates), the passthrough lane for inner QUIC, classified datagram scheduling, Retry under load, a persistent or shared replay cache, per-user replay cache quotas, traffic shaping profiles, port hopping, the h3 appearance. Brutal does not lower a rate that the path cannot carry, has no rate below 0.525 Mbit/s, and its caps only apply to clients that declare a rate. What a client sends in its first flight is held by the server until the client has proven that it is live, so a client that speaks first saves the handshake round trip but not the one after it. IPv6 is implemented but was never run. See section 12 of [`PROTOCOL.md`](PROTOCOL.md) for the complete list.
 
 ## License
 

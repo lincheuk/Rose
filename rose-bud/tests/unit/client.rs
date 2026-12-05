@@ -129,3 +129,50 @@ fn configuration_is_validated() {
         Err(Error::Config(_))
     ));
 }
+
+#[test]
+fn rates_below_the_lowest_brutal_rate_are_rejected() {
+    let config = |up: u64, down: u64| {
+        BudClientConfig::new(
+            Endpoint::new("127.0.0.1", 443),
+            crate::ServerKeys::generate().public_key(),
+            UserKey::generate(),
+        )
+        .with_rates(up, down)
+    };
+    let lowest = crate::MIN_BRUTAL_RATE;
+    assert_eq!(lowest, 65_536);
+    // Zero is "not set", the lowest rate is a rate.
+    for (up, down) in [(0, 0), (lowest, 0), (0, lowest), (lowest, lowest)] {
+        assert!(config(up, down).validate().is_ok(), "{up} {down}");
+        assert!(BudClient::new(config(up, down)).is_ok(), "{up} {down}");
+    }
+    // Anything between the two is refused, for either direction and whatever the
+    // congestion control: the download rate is what the server's Brutal sends at.
+    for (up, down) in [
+        (lowest - 1, 0),
+        (1, 0),
+        (0, lowest - 1),
+        (0, 1),
+        (62_500, 1_000_000),
+        (1_000_000, 62_500),
+    ] {
+        for control in [
+            CongestionControl::Bbr,
+            CongestionControl::Cubic,
+            CongestionControl::Brutal,
+        ] {
+            let config = config(up, down).with_congestion(control);
+            let Err(Error::Config(message)) = config.validate() else {
+                panic!("{up} {down} {control} was accepted");
+            };
+            // (Brutal without any upload rate is refused for that, first.)
+            assert!(
+                message.ends_with("the lowest rate is 0.525 Mbit/s (65536 bytes per second)")
+                    || (control == CongestionControl::Brutal && up == 0),
+                "{message}"
+            );
+            assert!(matches!(BudClient::new(config), Err(Error::Config(_))));
+        }
+    }
+}

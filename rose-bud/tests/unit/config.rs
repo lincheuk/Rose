@@ -21,6 +21,42 @@ fn default_windows_fit_the_fixed_zero_rtt_parameters() {
     assert!(transport.validate_server().is_err());
 }
 
+/// Brutal's pacer has to be told of every datagram, which quinn only does when it sends
+/// them one by one.
+#[test]
+fn brutal_connections_send_without_segmentation_offload() {
+    let offload = |transport: &BudTransport| {
+        let built = format!("{:?}", transport.build().unwrap());
+        match (
+            built.contains("enable_segmentation_offload: true"),
+            built.contains("enable_segmentation_offload: false"),
+        ) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => panic!("no segmentation offload setting in {built}"),
+        }
+    };
+    for mut transport in [
+        BudTransport::server_default(),
+        BudTransport::client_default(),
+    ] {
+        // quinn's default and the other controllers keep it.
+        assert!(offload(&transport));
+        transport.congestion = Some(crate::congestion::bbr_factory());
+        assert!(offload(&transport));
+        transport.congestion = Some(crate::congestion::cubic_factory());
+        assert!(offload(&transport));
+        transport.congestion = Some(crate::BrutalFactory::new(1_000_000));
+        assert!(!offload(&transport));
+        // The hook runs last and can still change anything else.
+        transport.tune = Some(Arc::new(|config| {
+            config.initial_rtt(Duration::from_millis(7));
+        }));
+        assert!(!offload(&transport));
+        assert!(format!("{:?}", transport.build().unwrap()).contains("initial_rtt: 7ms"));
+    }
+}
+
 /// A stream whose reader stopped holds one stream window of the connection window, and
 /// credit comes back in steps of an eighth. With 8 MiB per stream and 20 MiB per
 /// connection, three paused downloads stopped every other stream of the tunnel.

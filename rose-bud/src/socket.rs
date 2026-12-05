@@ -127,6 +127,7 @@ impl AsyncUdpSocket for BudSocket {
         Box::pin(WritePoller {
             socket: self,
             pending: None,
+            pace: None,
         })
     }
 
@@ -208,9 +209,20 @@ type WritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>
 
 /// Per-task write-readiness poller, so that any number of connections can wait for the
 /// same socket at once.
+///
+/// quinn creates one per connection and polls it right after it built a transmit, which
+/// makes it the place where a connection's Brutal pacer gets its timer: the controller
+/// leaves the time of its next packet behind (`crate::congestion::take_pacing_wake`),
+/// and the poller wakes the connection's driver at that time.
+///
+/// The timer lives and dies with the poller. quinn replaces the poller only in
+/// `Endpoint::rebind`, which this crate does not call; a rebind would lose an armed
+/// wake-up.
 struct WritePoller {
     socket: Arc<BudSocket>,
     pending: Option<WritableFuture>,
+    /// Wakes the connection when its pacer lets the next packet go.
+    pace: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl fmt::Debug for WritePoller {
@@ -222,6 +234,23 @@ impl fmt::Debug for WritePoller {
 impl UdpPoller for WritePoller {
     fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        // First, and whatever the socket says: the transmit quinn is about to send may
+        // have emptied the pacer's bucket.
+        if let Some(at) = crate::congestion::take_pacing_wake() {
+            let at = tokio::time::Instant::from_std(at);
+            let sleep = match &mut this.pace {
+                Some(sleep) => {
+                    sleep.as_mut().reset(at);
+                    sleep
+                }
+                pace => pace.insert(Box::pin(tokio::time::sleep_until(at))),
+            };
+            // Polled once to register the waker; the result does not matter, since a
+            // time that has come already finds the pacer's gate open. Outside the
+            // task's cooperative budget: with the budget used up a sleep returns
+            // without having set its timer.
+            let _ = Pin::new(&mut tokio::task::coop::unconstrained(sleep.as_mut())).poll(cx);
+        }
         let socket = &this.socket;
         let future = this.pending.get_or_insert_with(|| {
             let socket = socket.clone();

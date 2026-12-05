@@ -6,7 +6,13 @@
 //! another flow fills it. This bounds the queue in time instead: a payload is only
 //! queued while what is already waiting can leave within [`QUEUE_TIME`] at the rate the
 //! connection currently sends at.
+//!
+//! That rate is one congestion window per round trip, except under Brutal: there the
+//! pacer is the limit, the window is more than twice what is in flight (and reads as
+//! one byte whenever the pacer holds sending back), so the pacing rate is asked for
+//! instead.
 
+use crate::congestion::Brutal;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,15 +31,27 @@ pub(crate) fn queue_limit(
     max_datagram: usize,
     capacity: usize,
 ) -> usize {
-    let floor = MIN_QUEUE_DATAGRAMS
-        .saturating_mul(max_datagram)
-        .min(capacity);
     if rtt.is_zero() {
         return capacity;
     }
     // One window per round trip is the rate.
-    let bytes = window as f64 / rtt.as_secs_f64() * QUEUE_TIME.as_secs_f64();
+    rate_queue_limit(window as f64 / rtt.as_secs_f64(), max_datagram, capacity)
+}
+
+/// The number of bytes that may wait in the datagram send buffer of a connection that
+/// sends `rate` bytes per second.
+pub(crate) fn rate_queue_limit(rate: f64, max_datagram: usize, capacity: usize) -> usize {
+    let floor = MIN_QUEUE_DATAGRAMS
+        .saturating_mul(max_datagram)
+        .min(capacity);
+    let bytes = rate * QUEUE_TIME.as_secs_f64();
     (bytes as usize).clamp(floor, capacity.max(floor))
+}
+
+/// The rate the Brutal pacer of `connection` runs at, if the connection runs Brutal.
+fn brutal_pacing_rate(connection: &quinn::Connection) -> Option<u64> {
+    let state = connection.congestion_state().into_any();
+    state.downcast_ref::<Brutal>().map(Brutal::pacing_rate)
 }
 
 /// Decides whether a UDP payload may be queued on a connection; see the module
@@ -76,9 +94,14 @@ impl DatagramBudget {
         if refreshed != 0 && now.saturating_sub(refreshed) < REFRESH.as_millis() as u64 {
             return self.limit.load(Ordering::Relaxed);
         }
-        let path = connection.stats().path;
         let max_datagram = connection.max_datagram_size().unwrap_or(1200);
-        let limit = queue_limit(path.cwnd, path.rtt, max_datagram, self.capacity);
+        let limit = match brutal_pacing_rate(connection) {
+            Some(rate) => rate_queue_limit(rate as f64, max_datagram, self.capacity),
+            None => {
+                let path = connection.stats().path;
+                queue_limit(path.cwnd, path.rtt, max_datagram, self.capacity)
+            }
+        };
         self.limit.store(limit, Ordering::Relaxed);
         self.refreshed.store(now, Ordering::Relaxed);
         limit

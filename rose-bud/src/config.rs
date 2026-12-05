@@ -55,6 +55,10 @@ pub struct BudTransport {
     /// Initial round-trip estimate; `None` keeps quinn's default of 333 ms.
     pub initial_rtt: Option<Duration>,
     /// Congestion controller factory; `None` keeps quinn's default (Cubic).
+    ///
+    /// A connection whose factory builds [`Brutal`](crate::Brutal) controllers sends
+    /// without segmentation offload, one datagram per system call, because the pacer
+    /// has to be told of every datagram.
     pub congestion: Option<Arc<dyn ControllerFactory + Send + Sync + 'static>>,
     /// Bidirectional streams the peer may have open at once.
     pub max_concurrent_bidi_streams: u32,
@@ -90,7 +94,9 @@ pub struct BudTransport {
     ///
     /// The values above are validated against the fixed 0-RTT parameters; changes made
     /// here are not. A server that lowers a limit below the `ZERO_RTT_*` constants makes
-    /// every 0-RTT client fail with a transport parameter error.
+    /// every 0-RTT client fail with a transport parameter error. The hook must not
+    /// switch segmentation offload back on for a connection that runs Brutal: its rate
+    /// would no longer be held.
     pub tune: Option<TransportTuner>,
 }
 
@@ -182,6 +188,12 @@ impl BudTransport {
         }
         if let Some(factory) = &self.congestion {
             transport.congestion_controller_factory(factory.clone());
+            // Brutal's pacer charges what quinn reports as sent, and with segmentation
+            // offload quinn reports a batch after building it and some batches not at
+            // all. Without it every transmit is one datagram and every one is reported.
+            if crate::congestion::builds_brutal(factory) {
+                transport.enable_segmentation_offload(false);
+            }
         }
         if let Some(tune) = &self.tune {
             tune(&mut transport);

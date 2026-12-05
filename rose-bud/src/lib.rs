@@ -124,7 +124,7 @@ pub use config::{
     ZERO_RTT_MAX_BIDI_STREAMS, ZERO_RTT_MAX_DATA, ZERO_RTT_MAX_DATAGRAM_FRAME,
     ZERO_RTT_MAX_STREAM_DATA, ZERO_RTT_STREAM_WINDOW_FACTOR,
 };
-pub use congestion::{Brutal, BrutalFactory, BrutalHandle, CongestionControl};
+pub use congestion::{Brutal, BrutalFactory, BrutalHandle, CongestionControl, MIN_BRUTAL_RATE};
 pub use connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
 pub use error::{Error, Result};
 pub use keys::{ServerKeys, ServerPublicKey, UID_LEN, UserKey};

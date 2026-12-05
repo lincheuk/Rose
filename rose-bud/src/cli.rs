@@ -6,8 +6,8 @@
 use crate::protocol::MAX_PADDING;
 use crate::socks5::{Socks5Options, serve_socks5};
 use crate::{
-    BudCipher, BudClient, BudClientConfig, CongestionControl, QuicPolicy, ServerKeys,
-    ServerPublicKey, TunnelFailure, UserKey,
+    BudCipher, BudClient, BudClientConfig, CongestionControl, MIN_BRUTAL_RATE, QuicPolicy,
+    ServerKeys, ServerPublicKey, TunnelFailure, UserKey,
 };
 use rose_core::Endpoint;
 use std::io::Write as _;
@@ -27,6 +27,7 @@ Options:
   --congestion NAME       bbr (default), cubic or brutal
   --up-mbps N             upload rate in Mbit/s; the Brutal send rate (required for brutal)
   --down-mbps N           download rate in Mbit/s, declared to the server for its Brutal
+                          (both rates: at least 0.525)
   --quic POLICY           QUIC to port 443: auto, block or tunnel (default: server's advice)
   --no-zero-rtt           send nothing before the handshake completed
   --fast-open             answer SOCKS5 CONNECT before the server reported on the destination
@@ -80,7 +81,8 @@ fn parse_endpoint(text: &str) -> Result<Endpoint, String> {
     Ok(Endpoint::new(host, port))
 }
 
-/// Parses a rate in Mbit/s into bytes per second.
+/// Parses a rate in Mbit/s into bytes per second. Zero stands for "not set"; anything
+/// else below the lowest rate Brutal paces at is refused.
 fn parse_rate(text: &str) -> Result<u64, String> {
     let mbps: f64 = text
         .parse()
@@ -88,7 +90,13 @@ fn parse_rate(text: &str) -> Result<u64, String> {
     if !(mbps.is_finite() && mbps >= 0.0) {
         return Err(format!("{text}: expected a rate in Mbit/s"));
     }
-    Ok((mbps * 125_000.0) as u64)
+    let rate = (mbps * 125_000.0) as u64;
+    if mbps > 0.0 && rate < MIN_BRUTAL_RATE {
+        return Err(format!(
+            "{text}: the lowest rate is 0.525 Mbit/s ({MIN_BRUTAL_RATE} bytes per second)"
+        ));
+    }
+    Ok(rate)
 }
 
 /// Parses the arguments after the program name.

@@ -2,7 +2,8 @@
 
 use rose_bud::rose_core::Endpoint;
 use rose_bud::{
-    BudServer, BudServerConfig, BudUser, CongestionControl, QuicPolicy, ServerKeys, UserKey,
+    BudServer, BudServerConfig, BudUser, CongestionControl, MIN_BRUTAL_RATE, QuicPolicy,
+    ServerKeys, UserKey,
 };
 use std::process::ExitCode;
 
@@ -17,9 +18,11 @@ Options:
   --user-secret NAME:TEXT   a user whose key is derived from a high-entropy secret
   --congestion NAME         bbr (default), cubic or brutal (send at the rate each client
                             declares; clients that declare none get bbr)
-  --max-send-mbps N         cap of the Brutal rate of any connection, in Mbit/s (0: no cap);
-                            without effect unless --congestion is brutal
+  --max-send-mbps N         cap of the Brutal rate of any connection, in Mbit/s (0: no cap,
+                            otherwise at least 0.525); without effect unless --congestion
+                            is brutal
   --recv-mbps N             the server's receive rate announced to clients, in Mbit/s
+                            (at least 0.525)
   --quic-advice POLICY      advice to clients on QUIC to port 443: auto, block or tunnel
   --no-udp                  do not relay UDP
   --no-zero-rtt             do not accept requests in the first flight";
@@ -35,6 +38,8 @@ fn parse_endpoint(text: &str) -> Result<Endpoint, String> {
     ))
 }
 
+/// Parses a rate in Mbit/s into bytes per second. Zero stands for "not set"; anything
+/// else below the lowest rate Brutal paces at is refused.
 fn parse_rate(text: &str) -> Result<u64, String> {
     let mbps: f64 = text
         .parse()
@@ -42,7 +47,13 @@ fn parse_rate(text: &str) -> Result<u64, String> {
     if !(mbps.is_finite() && mbps >= 0.0) {
         return Err(format!("{text}: expected a rate in Mbit/s"));
     }
-    Ok((mbps * 125_000.0) as u64)
+    let rate = (mbps * 125_000.0) as u64;
+    if mbps > 0.0 && rate < MIN_BRUTAL_RATE {
+        return Err(format!(
+            "{text}: the lowest rate is 0.525 Mbit/s ({MIN_BRUTAL_RATE} bytes per second)"
+        ));
+    }
+    Ok(rate)
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, String> {

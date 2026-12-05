@@ -37,7 +37,9 @@ pub struct BudUser {
     pub key: UserKey,
     /// Upper bound in bytes per second for what the server sends to this user when a
     /// rate-based congestion controller is in use. `None` means no per-user limit. The
-    /// transport does not enforce it; it is carried here for the proxy layer.
+    /// transport does not enforce it; it is carried here for the proxy layer. Brutal
+    /// does not pace below [`MIN_BRUTAL_RATE`](crate::MIN_BRUTAL_RATE): a lower limit
+    /// is that rate.
     pub send_rate_limit: Option<u64>,
 }
 

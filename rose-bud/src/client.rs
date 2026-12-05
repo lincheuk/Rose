@@ -4,6 +4,7 @@
 use crate::budget::DatagramBudget;
 use crate::congestion::{
     BrutalFactory, BrutalHandle, CongestionControl, bbr_factory, cubic_factory,
+    is_configurable_rate,
 };
 use crate::connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
 use crate::protocol::{
@@ -58,10 +59,12 @@ pub struct BudClientConfig {
     /// Congestion control of the client's sending direction.
     pub congestion: CongestionControl,
     /// The upload rate in bytes per second: the target of [`CongestionControl::Brutal`]
-    /// (required for it, capped by the receive rate the server announces).
+    /// (required for it, capped by the receive rate the server announces). `0` or at
+    /// least [`MIN_BRUTAL_RATE`](crate::MIN_BRUTAL_RATE).
     pub up_rate: u64,
     /// The download rate in bytes per second, declared to the server as this client's
     /// receive rate. `0` declares nothing; a server running Brutal then falls back.
+    /// Otherwise at least [`MIN_BRUTAL_RATE`](crate::MIN_BRUTAL_RATE).
     pub down_rate: u64,
     /// How QUIC flows to port 443 are treated; `None` follows the server's advice.
     pub quic: Option<QuicPolicy>,
@@ -152,6 +155,16 @@ impl BudClientConfig {
             && self.transport.congestion.is_none()
         {
             return Err(Error::Config("brutal needs an upload rate"));
+        }
+        if !is_configurable_rate(self.up_rate) {
+            return Err(Error::Config(
+                "up_rate: the lowest rate is 0.525 Mbit/s (65536 bytes per second)",
+            ));
+        }
+        if !is_configurable_rate(self.down_rate) {
+            return Err(Error::Config(
+                "down_rate: the lowest rate is 0.525 Mbit/s (65536 bytes per second)",
+            ));
         }
         if self.flow_table_size > MAX_FLOW_TABLE_SIZE {
             return Err(Error::Config("flow_table_size exceeds MAX_FLOW_TABLE_SIZE"));

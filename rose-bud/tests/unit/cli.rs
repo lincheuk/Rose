@@ -102,7 +102,7 @@ fn client_options_are_parsed_with_and_without_the_command_word() {
             "--up-mbps",
             "20",
             "--down-mbps",
-            "0.5",
+            "0.75",
             "--quic",
             "block",
             "--no-zero-rtt",
@@ -116,7 +116,7 @@ fn client_options_are_parsed_with_and_without_the_command_word() {
         assert_eq!(options.listen, "127.0.0.1:0");
         assert_eq!(options.config.congestion, CongestionControl::Brutal);
         assert_eq!(options.config.up_rate, 2_500_000);
-        assert_eq!(options.config.down_rate, 62_500);
+        assert_eq!(options.config.down_rate, 93_750);
         assert_eq!(options.config.quic, Some(QuicPolicy::Block));
         assert!(!options.config.zero_rtt);
         assert!(options.socks.fast_open);
@@ -148,6 +148,55 @@ fn client_options_are_parsed_with_and_without_the_command_word() {
         derived.config.user_key.uid(),
         UserKey::from_secret("correct horse battery staple").uid()
     );
+}
+
+#[test]
+fn rates_below_the_lowest_brutal_rate_are_rejected() {
+    assert_eq!(parse_rate("0"), Ok(0));
+    assert_eq!(parse_rate("0.0"), Ok(0));
+    assert_eq!(parse_rate("0.525"), Ok(65_625));
+    assert_eq!(parse_rate("0.524288"), Ok(65_536));
+    assert_eq!(parse_rate("1"), Ok(125_000));
+    for text in ["0.5", "0.524", "0.1", "0.000001", "1e-9"] {
+        let error = parse_rate(text).expect_err(text);
+        assert_eq!(
+            error,
+            format!("{text}: the lowest rate is 0.525 Mbit/s (65536 bytes per second)")
+        );
+    }
+    for text in ["-1", "nan", "inf", "fast", ""] {
+        let error = parse_rate(text).expect_err(text);
+        assert!(error.ends_with("expected a rate in Mbit/s"), "{error}");
+    }
+
+    let server_key = ServerKeys::generate().public_key().to_base64();
+    let user_key = UserKey::generate().to_base64();
+    let base = [
+        "--server",
+        "h:1",
+        "--server-key",
+        server_key.as_str(),
+        "--user-key",
+        user_key.as_str(),
+    ];
+    for (flag, value, accepted) in [
+        ("--up-mbps", "0.5", false),
+        ("--down-mbps", "0.5", false),
+        ("--down-mbps", "0.3", false),
+        ("--up-mbps", "0.525", true),
+        ("--down-mbps", "0.525", true),
+        ("--down-mbps", "0", true),
+    ] {
+        let mut list = base.to_vec();
+        list.extend_from_slice(&[flag, value]);
+        match parse_args(args(&list)) {
+            Ok(_) => assert!(accepted, "{flag} {value} was accepted"),
+            Err(error) => {
+                assert!(!accepted, "{flag} {value}: {error}");
+                assert!(error.contains("the lowest rate is 0.525 Mbit/s"), "{error}");
+            }
+        }
+    }
 }
 
 #[test]

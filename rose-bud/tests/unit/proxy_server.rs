@@ -77,6 +77,50 @@ fn configuration_is_validated() {
 }
 
 #[test]
+fn rates_below_the_lowest_brutal_rate_are_rejected() {
+    let config = || {
+        BudServerConfig::new(
+            Endpoint::new("127.0.0.1", 0),
+            ServerKeys::generate(),
+            vec![BudUser::new("alice", crate::UserKey::generate())],
+        )
+    };
+    let lowest = crate::MIN_BRUTAL_RATE;
+    // No cap, a cap of zero (no cap either) and the lowest rate are fine.
+    for max_send in [None, Some(0), Some(lowest), Some(12_500_000)] {
+        assert!(BudServer::new(config().with_max_send_rate(max_send)).is_ok());
+    }
+    for recv in [0, lowest, 12_500_000] {
+        assert!(BudServer::new(config().with_recv_rate(recv)).is_ok());
+    }
+    for rate in [1, 62_500, lowest - 1] {
+        for config in [
+            config().with_max_send_rate(Some(rate)),
+            config().with_recv_rate(rate),
+            // Whether the server runs Brutal or not: the receive rate is for the
+            // clients' Brutal.
+            config()
+                .with_congestion(CongestionControl::Brutal)
+                .with_max_send_rate(Some(rate)),
+        ] {
+            let Err(Error::Config(message)) = BudServer::new(config) else {
+                panic!("{rate} was accepted");
+            };
+            assert!(
+                message.ends_with("the lowest rate is 0.525 Mbit/s (65536 bytes per second)"),
+                "{message}"
+            );
+        }
+    }
+    // A user's limit can change while the server runs and is not refused: Brutal
+    // paces such a connection at the lowest rate.
+    let mut limited = config();
+    limited.users[0].send_rate_limit = Some(1000);
+    assert!(BudServer::new(limited).is_ok());
+    assert_eq!(brutal_send_rate(5_000_000, None, Some(1000)), Some(1000));
+}
+
+#[test]
 fn settings_reflect_the_configuration() {
     let config = BudServerConfig::new(
         Endpoint::new("127.0.0.1", 0),

@@ -2,7 +2,9 @@
 //! datagrams, on top of the transport's [`BudListener`].
 
 use crate::budget::DatagramBudget;
-use crate::congestion::{BrutalFactory, CongestionControl, bbr_factory, cubic_factory};
+use crate::congestion::{
+    BrutalFactory, CongestionControl, bbr_factory, cubic_factory, is_configurable_rate,
+};
 use crate::listener::{
     BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
     ServerSettings,
@@ -62,16 +64,19 @@ pub struct BudServerConfig {
     ///
     /// With [`CongestionControl::Brutal`] a connection is sent to at the receive rate
     /// its client declared, capped by [`BudServerConfig::max_send_rate`] and the user's
-    /// limit. A client that declared nothing is served with BBR and is not rate
+    /// limit, and paced at [`MIN_BRUTAL_RATE`](crate::MIN_BRUTAL_RATE) if that is less.
+    /// A client that declared nothing is served with BBR and is not rate
     /// limited: the two limits cap declared rates, they are not targets, because a
     /// fixed rate that the path to a client cannot carry would only be lost on the
     /// way. With Cubic or BBR, declared rates and both limits are ignored.
     pub congestion: CongestionControl,
     /// Upper bound in bytes per second for the Brutal rate of any connection. Without
-    /// effect on connections that do not run Brutal.
+    /// effect on connections that do not run Brutal. At least
+    /// [`MIN_BRUTAL_RATE`](crate::MIN_BRUTAL_RATE); `Some(0)` is no bound.
     pub max_send_rate: Option<u64>,
     /// The server's receive rate in bytes per second, announced to clients as the cap of
-    /// their Brutal rate. `0` announces nothing.
+    /// their Brutal rate. `0` announces nothing; otherwise at least
+    /// [`MIN_BRUTAL_RATE`](crate::MIN_BRUTAL_RATE).
     pub recv_rate: u64,
     /// Whether UDP is relayed.
     pub udp_enabled: bool,
@@ -161,8 +166,8 @@ impl BudServerConfig {
 }
 
 /// The most Brutal ever sends at, whatever a client declares and whatever the limits
-/// say: 10 Gbit/s, in bytes per second. A window computed from more than that would
-/// switch off pacing and with it every reaction to loss.
+/// say: 10 Gbit/s, in bytes per second. A sanity bound on a number that comes from the
+/// peer.
 pub(crate) const MAX_BRUTAL_RATE: u64 = 1_250_000_000;
 
 /// The rate a connection is sent to under Brutal: the client's declared receive rate,
@@ -237,6 +242,16 @@ impl<D: Dialer + 'static> BudServer<D> {
         }
         if u64::from(config.response_padding) > MAX_PADDING {
             return Err(Error::Config("response_padding exceeds MAX_PADDING"));
+        }
+        if !is_configurable_rate(config.max_send_rate.unwrap_or(0)) {
+            return Err(Error::Config(
+                "max_send_rate: the lowest rate is 0.525 Mbit/s (65536 bytes per second)",
+            ));
+        }
+        if !is_configurable_rate(config.recv_rate) {
+            return Err(Error::Config(
+                "recv_rate: the lowest rate is 0.525 Mbit/s (65536 bytes per second)",
+            ));
         }
         let users = config.users.clone();
         Ok(Self {
