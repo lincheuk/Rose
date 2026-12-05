@@ -301,9 +301,13 @@ fn build_inbounds(
                 ));
             }
             let cfg = bud_config(obj, path, listen.clone(), handshake_timeout)?;
+            let more_ports = cfg.listen_ports().len() - 1;
             let server = rose_bud::BudServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
-            let summary = format!("{tag} (bud @ {listen})");
+            let summary = match more_ports {
+                0 => format!("{tag} (bud @ {listen})"),
+                more => format!("{tag} (bud @ {listen} +{more} ports)"),
+            };
             return Ok(vec![(Arc::new(BudInbound::new(tag, server)), summary)]);
         }
         "masque" => {
@@ -1397,6 +1401,17 @@ fn bud_config(
     if let Some(rate) = opt_mbps(obj, "recv_mbps", path)? {
         cfg = cfg.with_recv_rate(rate);
     }
+    if let Some(ports) = opt_str(obj, "hop_ports", path)? {
+        let ports = rose_bud::PortSet::parse(ports)
+            .map_err(|e| format!("{path}.hop_ports: {e} (expected ports and ranges, such as \"20000-20063\")"))?;
+        cfg = cfg.with_hop_ports(Some(ports));
+        if cfg.listen_ports().len() > rose_bud::MAX_LISTEN_PORTS {
+            return Err(format!(
+                "{path}.hop_ports: more than {} ports with \"port\"; for a larger set listen on one port and redirect the others to it with a firewall rule",
+                rose_bud::MAX_LISTEN_PORTS
+            ));
+        }
+    }
     if let Some(secs) = opt_u64(obj, "idle_timeout_secs", path)? {
         let idle = Duration::from_secs(secs);
         if secs < BUD_MIN_IDLE_TIMEOUT_SECS || rose_bud::quinn::IdleTimeout::try_from(idle).is_err()
@@ -1702,6 +1717,7 @@ fn validate_inbound_keys(
             "congestion",
             "max_send_mbps",
             "recv_mbps",
+            "hop_ports",
             "idle_timeout_secs",
             "udp",
             "zero_rtt",
@@ -2169,6 +2185,40 @@ mod tests {
         let cfg = bud_options(r#", "max_send_mbps": 0.524288, "recv_mbps": 0.525"#);
         assert_eq!(cfg.max_send_rate, Some(rose_bud::MIN_BRUTAL_RATE));
         assert_eq!(cfg.recv_rate, 65_625);
+    }
+
+    #[test]
+    fn bud_inbound_takes_more_ports() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+
+        let cfg = bud_options(r#", "hop_ports": "20000-20062,4433""#);
+        assert_eq!(cfg.listen_ports().len(), 64);
+        assert_eq!(cfg.listen_ports().first(), 4433);
+        assert!(cfg.listen_ports().contains(20_062) && !cfg.listen_ports().contains(20_063));
+        assert_eq!(bud_options("").listen_ports().len(), 1);
+
+        let loaded =
+            load_str(&bud_inbound(&private_key, &format!(r#"{users}, "hop_ports": "20000-20002""#)))
+                .unwrap();
+        assert_eq!(loaded.inbound_summaries, ["bud-in (bud @ 127.0.0.1:4433 +3 ports)"]);
+
+        for (option, expect) in [
+            (r#""hop_ports": 20000"#, ".hop_ports: expected string"),
+            (r#""hop_ports": """#, ".hop_ports:"),
+            (r#""hop_ports": "20000-""#, ".hop_ports:"),
+            (r#""hop_ports": "0-10""#, ".hop_ports:"),
+            (r#""hop_ports": "30000-20000""#, ".hop_ports:"),
+            (r#""hop_ports": "20000-21023""#, ".hop_ports: more than 1024 ports"),
+        ] {
+            let raw = bud_inbound(&private_key, &format!("{users}, {option}"));
+            let message = load_str(&raw).err().expect("config must be rejected");
+            assert!(message.contains(expect), "{option}: {message}");
+        }
+        // 1023 more ports and the inbound's own make 1024.
+        let raw = bud_inbound(&private_key, &format!(r#"{users}, "hop_ports": "20000-21022""#));
+        assert!(load_str(&raw).is_ok());
     }
 
     /// Typing mistakes must not silently turn an option off.
