@@ -715,6 +715,8 @@ pub(crate) struct PathKick {
     last: AtomicU64,
     /// Wakes whoever sends the probe that follows a kick (the proxy layer).
     moved: tokio::sync::Notify,
+    /// Wakes whoever follows the peer's address (a server on several ports).
+    path: tokio::sync::Notify,
     started: OnceLock<Instant>,
 }
 
@@ -749,6 +751,21 @@ impl PathKick {
     /// Resolves after the next kick (or at once, if one happened since the last call).
     pub(crate) async fn kicked(&self) {
         self.moved.notified().await;
+    }
+
+    /// quinn made a controller for another path of the connection: the peer's
+    /// address changed.
+    fn path_changed(&self) {
+        self.path.notify_one();
+    }
+
+    /// Resolves after the peer's address changed (or at once, if it did since the
+    /// last call). quinn tells nobody else: `PathData::from_previous` clones the
+    /// controller for an address in the same IPv4 network, `PathData::new` has the
+    /// factory build one for any other, and `Connection::migrate` does one of the
+    /// two before the address counts.
+    pub(crate) async fn path_changes(&self) {
+        self.path.notified().await;
     }
 
     /// Whether packets may leave past the window right now.
@@ -787,6 +804,8 @@ pub(crate) struct AckWitness {
     inner: SharedControllerFactory,
     hop: Option<Arc<HopShared>>,
     kick: Arc<PathKick>,
+    /// The controller of the connection's first path was built.
+    built: AtomicBool,
 }
 
 impl AckWitness {
@@ -800,6 +819,7 @@ impl AckWitness {
             inner: inner.unwrap_or_else(cubic_factory),
             kick: hop.kick().clone(),
             hop: Some(hop),
+            built: AtomicBool::new(false),
         })
     }
 
@@ -812,12 +832,17 @@ impl AckWitness {
             inner: inner.unwrap_or_else(cubic_factory),
             hop: None,
             kick,
+            built: AtomicBool::new(false),
         })
     }
 }
 
 impl ControllerFactory for AckWitness {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        // Every controller after the first is for an address the peer moved to.
+        if self.built.swap(true, Ordering::Relaxed) {
+            self.kick.path_changed();
+        }
         Box::new(Witnessed {
             inner: self.inner.clone().build(now, current_mtu),
             hop: self.hop.clone(),
@@ -923,6 +948,7 @@ impl Controller for Witnessed {
 
     fn clone_box(&self) -> Box<dyn Controller> {
         // quinn clones the controller for a new path, on which nothing is in flight.
+        self.kick.path_changed();
         Box::new(Self {
             inner: self.inner.clone_box(),
             hop: self.hop.clone(),

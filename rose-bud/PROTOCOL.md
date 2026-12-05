@@ -683,11 +683,17 @@ than the amplification limit of section 8 allows.
   connected client: an address with a connection, or one whose datagram is a first
   flight that passed section 8.1 from that address. (This implementation does both.
   It knows a client at the address of its first flight and, once the client's
-  address changed, at the one it finds when the next request arrives; in between,
-  such a client's entry is one of those that go first. For an address that is no
-  client's a full table is searched when a sixteenth of it can go, and otherwise
-  once per second at most; a datagram that finds no room is answered from the first
-  port.)
+  address changed, at the new address and the one before it. The library changes to an
+  address before it has verified it, so an address written on a recorded datagram
+  of a client is known as that client's as well, until the client's address changes
+  again; an address at which another connection is known is not taken that way. For
+  an address that is no client's a full table is searched when a sixteenth of it
+  can go, and otherwise once per second at most; a datagram that finds no room is
+  answered from the first port. A verified first flight makes a table full of
+  connected clients give up a sixteenth of its entries like any other new client:
+  whoever holds a user's key can have that many quiet clients answered from the
+  first port until they send again, for one key agreement on each side per
+  flight.)
 * **Port sets: what an observer can do.** A change of port is visible: the same client
   address continues an established exchange with a new port of the same server without
   a handshake-sized datagram, and all ports a client uses are linked by its unchanged
@@ -940,9 +946,13 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   an entry lapses after the idle timeout; `BudStats::reply_ports_evicted`,
   `BudStats::reply_ports_refused`); a client whose entry is gone is answered
   from the first port until it sends again. The library follows a client to a new
-  address without telling anybody; the server looks at the address when a request
-  arrives, and until then a change of port at the new address is not followed by
-  what section 8.3 has both sides send at once. A listener reads its ports in turn, at
+  address without telling the application, but it makes the congestion controller
+  of the new path then (`PathData::from_previous` clones the old one for an address
+  in the same IPv4 network, `PathData::new` asks the factory otherwise): the wrapper
+  of (4) takes that as the sign, and the server tells the table of reply ports where
+  the client is. The library also goes back to the address before, and tells nobody
+  at all, when the new one was not verified within three probe timeouts; so the
+  server looks at the address once per second for 30 seconds after each change. A listener reads its ports in turn, at
   most 16 batches from one before the next, and reports to the library the smallest
   segmentation limit of its sockets. The tests in `tests/hopping.rs` MUST be re-run
   for every library upgrade.

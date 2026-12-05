@@ -382,7 +382,13 @@ fn rule_changes(stats: Option<HopStats>) -> u64 {
 /// completes in the same tunnel with the right content, whichever direction of the
 /// port was blocked.
 async fn transfer_survives_a_block(upload: bool, block: Block, silence: Duration) {
-    let what = format!("upload {upload}, {block:?}, silence {silence:?}");
+    transfer_survives(upload, block, silence, false).await;
+}
+
+/// With `rebind`, the server sees the client at another address from the first second
+/// on, as after a new address mapping on the client's path.
+async fn transfer_survives(upload: bool, block: Block, silence: Duration, rebind: bool) {
+    let what = format!("upload {upload}, {block:?}, silence {silence:?}, rebind {rebind}");
     let rate = 600 << 10;
     let total: usize = 4 << 20;
     let server = ProxyServer::start_ports(4, |_| {}).await;
@@ -405,7 +411,11 @@ async fn transfer_survives_a_block(upload: bool, block: Block, silence: Duration
     // Block the port in use when a quarter went through, and watch for the longest
     // time without progress.
     let blocker = async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if rebind {
+            relay.rebind();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
         (relay.block_current(block), relay.elapsed())
     };
     let transfer = async {
@@ -510,6 +520,20 @@ async fn an_upload_survives_a_port_blocked_towards_the_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_survives_a_port_blocked_towards_the_client() {
     transfer_survives_a_block(true, Block::Down, millis(600)).await;
+}
+
+/// A client whose address changed during a transfer opens no stream that would tell
+/// the server so. The server follows it all the same: when the port is blocked
+/// afterwards, the transfer continues as fast as without the change of address, and
+/// the server's probe says that it noticed the change of port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_survives_a_blocked_port_after_a_change_of_address() {
+    transfer_survives(false, Block::Both, millis(600), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_survives_a_blocked_port_after_a_change_of_address() {
+    transfer_survives(true, Block::Both, millis(600), true).await;
 }
 
 /// Once with the thresholds a client has by default.

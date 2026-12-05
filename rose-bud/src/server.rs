@@ -44,6 +44,12 @@ const MAX_CONCURRENT_RESOLVES: usize = 32;
 const MAX_ROUTES: usize = 4096;
 /// How often idle UDP sessions and flows are collected.
 const REAP_INTERVAL: Duration = Duration::from_secs(10);
+/// After a client's address changed, the server on several ports looks at it again
+/// this often,
+const PATH_LOOK: Duration = Duration::from_secs(1);
+/// and this many times: quinn goes back to the address before when the new one is
+/// not verified within three probe timeouts, which are seconds on a slow path.
+const PATH_LOOKS: u32 = 30;
 
 /// Configuration of a [`BudServer`].
 #[derive(Clone, Debug)]
@@ -456,7 +462,7 @@ impl<D: Dialer + 'static> BudServer<D> {
     pub async fn serve_connection(&self, mut incoming: BudIncoming) -> Result<()> {
         let config = &self.inner.config;
         let connection = incoming.connection.clone();
-        let mut path_watch = incoming.path_kick.take();
+        let path_watch = incoming.path_kick.take();
         let hello = Hello::decode(&incoming.client_hello).unwrap_or_default();
         let context = SessionContext {
             peer: Some(incoming.remote_address),
@@ -519,28 +525,36 @@ impl<D: Dialer + 'static> BudServer<D> {
         // carrying one direction. A probe goes after the packets the kick let out: its
         // acknowledgement tells this side what of its own was lost on the old port,
         // also when it has nothing more to send (section 15.2 of `PROTOCOL.md`).
-        let moved = path_watch.as_ref().map(|watch| {
+        //
+        // The reply table knows the client by its address. quinn follows a client
+        // whose address changes without a word to the application; its controller
+        // hears of it (`PathKick::path_changes`), and the table is told here. quinn
+        // changes to an address before it has verified it and comes back without a
+        // word to anybody when the verification fails, three probe timeouts later:
+        // for that the address is looked at again for a while.
+        let moved = path_watch.map(|mut watch| {
             let kick = watch.kick.clone();
             let connection = connection.clone();
             tokio::spawn(async move {
+                let mut looks = 0;
                 loop {
-                    kick.kicked().await;
-                    if connection.send_datagram(crate::udp::probe()).is_err()
-                        && connection.close_reason().is_some()
-                    {
-                        return;
+                    tokio::select! {
+                        _ = kick.kicked() => {
+                            if connection.send_datagram(crate::udp::probe()).is_err()
+                                && connection.close_reason().is_some()
+                            {
+                                return;
+                            }
+                        }
+                        _ = kick.path_changes() => looks = PATH_LOOKS,
+                        _ = tokio::time::sleep(PATH_LOOK), if looks > 0 => looks -= 1,
                     }
+                    watch.follow(connection.remote_address());
                 }
             })
         });
 
         while let Ok((send, recv)) = connection.accept_bi().await {
-            // The reply table knows the client at the address of its first flight.
-            // quinn follows a client whose address changes without a word; a new
-            // request is where this side looks.
-            if let Some(watch) = &mut path_watch {
-                watch.follow(connection.remote_address());
-            }
             let server = self.clone();
             let context = context.clone();
             let confirmed = confirmed.clone();

@@ -70,6 +70,8 @@ struct State {
     blocked: Vec<Option<Block>>,
     /// Nothing is forwarded at all.
     cut: bool,
+    /// The client's address mapping changed: the server sees another address.
+    rebound: bool,
     log: Vec<Hopped>,
 }
 
@@ -215,8 +217,9 @@ impl HopRelay {
             .iter()
             .map(|socket| socket.local_addr().unwrap().port())
             .collect();
-        // One upstream socket for everything, or one per front port.
-        let upstream_count = if nat == Nat::Symmetric { fronts } else { 1 };
+        // One upstream socket for everything and a second one for after
+        // [`HopRelay::rebind`], or one per front port.
+        let upstream_count = if nat == Nat::Symmetric { fronts } else { 2 };
         let mut upstream = Vec::new();
         for _ in 0..upstream_count {
             upstream.push(Arc::new(
@@ -228,8 +231,13 @@ impl HopRelay {
         // Client to server.
         let (up, task) = delay_line(one_way, rate, {
             let (upstream, servers, mapping) = (upstream.clone(), servers.clone(), mapping.clone());
+            let shared = shared.clone();
             move |port, data| {
-                let socket = &upstream[port % upstream.len()];
+                let socket = if nat == Nat::Symmetric {
+                    &upstream[port]
+                } else {
+                    &upstream[usize::from(shared.state.lock().unwrap().rebound)]
+                };
                 let _ = socket.try_send_to(&data, servers[mapping[port]]);
             }
         });
@@ -293,6 +301,13 @@ impl HopRelay {
             shared,
             tasks,
         }
+    }
+
+    /// From now on the server sees the client at another address, as after a new
+    /// address mapping on the client's path. Not for [`Nat::Symmetric`].
+    pub fn rebind(&self) {
+        assert_ne!(self.shared.nat, Nat::Symmetric);
+        self.shared.state.lock().unwrap().rebound = true;
     }
 
     /// The front ports as a client's port set is written.

@@ -827,7 +827,8 @@ impl PerConnection {
             PathWatch {
                 kick,
                 socket: socket.clone(),
-                remote,
+                remote: ReplyPorts::key(remote),
+                before: None,
             }
         });
         transport.congestion = factory;
@@ -849,18 +850,30 @@ pub(crate) struct PathWatch {
     socket: Arc<BudSocket>,
     /// The client's address as the table knows it.
     remote: SocketAddr,
+    /// The address before that one, which the table knows as well.
+    before: Option<SocketAddr>,
 }
 
 impl PathWatch {
     /// The connection's client is at `remote` now. A client whose address changed
     /// (a new address mapping on its path; QUIC calls it a migration) is known to
-    /// the table at the address of its first flight until this is called.
+    /// the table at the addresses this was called with last and the time before.
+    ///
+    /// The address before the current one stays known because quinn changes to an
+    /// address before it has verified it, and goes back when the verification fails:
+    /// the address a client is really at must not be unknown in between, when
+    /// somebody sent one of its datagrams again from elsewhere.
     pub(crate) fn follow(&mut self, remote: SocketAddr) {
+        let remote = ReplyPorts::key(remote);
         if remote == self.remote {
             return;
         }
+        let gone = self
+            .before
+            .replace(self.remote)
+            .filter(|gone| *gone != remote);
         if let Some(replies) = self.socket.replies() {
-            replies.moved_to(self.remote, remote, &self.kick);
+            replies.moved_to(gone, remote, &self.kick);
         }
         self.remote = remote;
     }

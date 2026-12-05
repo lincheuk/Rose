@@ -994,3 +994,26 @@ async fn a_kick_wakes_whoever_waits_for_it() {
             .is_err()
     );
 }
+
+/// quinn tells nobody that a peer's address changed, but it makes the controller of
+/// the new path: a clone for an address in the same network, a new one from the
+/// factory otherwise. The first controller of a connection is no change.
+#[tokio::test]
+async fn a_controller_for_another_path_says_that_the_address_changed() {
+    async fn changed(kick: &PathKick) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), kick.path_changes())
+            .await
+            .is_ok()
+    }
+    let now = Instant::now();
+    let kick = Arc::new(PathKick::default());
+    let factory = AckWitness::kicked(Some(bbr_factory()), kick.clone());
+    let first = factory.clone().build(now, MTU);
+    assert!(!changed(&kick).await);
+    let _same_network = first.clone_box();
+    assert!(changed(&kick).await);
+    assert!(!changed(&kick).await);
+    let _other_network = factory.build(now, MTU);
+    assert!(changed(&kick).await);
+    assert!(!changed(&kick).await);
+}

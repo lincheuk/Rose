@@ -342,7 +342,7 @@ impl ReplyPorts {
 
     /// Address and port only: an IPv6 socket address also carries a flow label and a
     /// scope id.
-    fn key(remote: SocketAddr) -> SocketAddr {
+    pub(crate) fn key(remote: SocketAddr) -> SocketAddr {
         SocketAddr::new(remote.ip(), remote.port())
     }
 
@@ -373,19 +373,35 @@ impl ReplyPorts {
         paths.insert(Self::key(remote), Arc::downgrade(kick));
     }
 
-    /// The client of the connection that `kick` belongs to is at `remote` now and
-    /// no longer at `before`.
-    pub(crate) fn moved_to(&self, before: SocketAddr, remote: SocketAddr, kick: &Arc<PathKick>) {
-        let (before, remote) = (Self::key(before), Self::key(remote));
+    /// The client of the connection that `kick` belongs to is at `remote` now, and
+    /// no longer at `gone` if that is given.
+    ///
+    /// An address at which another connection is known stays that connection's.
+    /// quinn changes to an address before it has verified it, so that `remote` may
+    /// be an address somebody wrote on a recorded datagram of this client: it must
+    /// not cost the client that is really there its place. (Of two connections that
+    /// come from one address, [`ReplyPorts::watch`] knows the later one.)
+    pub(crate) fn moved_to(
+        &self,
+        gone: Option<SocketAddr>,
+        remote: SocketAddr,
+        kick: &Arc<PathKick>,
+    ) {
+        let remote = Self::key(remote);
+        let ours = |known: &Weak<PathKick>| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick));
         let mut paths = self.paths.lock().unwrap();
         // Another connection may have come from the old address since.
-        if paths
-            .get(&before)
-            .is_some_and(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
-        {
-            paths.remove(&before);
+        if let Some(gone) = gone.map(Self::key) {
+            if paths.get(&gone).is_some_and(ours) {
+                paths.remove(&gone);
+            }
         }
-        paths.insert(remote, Arc::downgrade(kick));
+        match paths.get(&remote) {
+            Some(known) if known.strong_count() > 0 && !ours(known) => {}
+            _ => {
+                paths.insert(remote, Arc::downgrade(kick));
+            }
+        }
     }
 
     /// The client at `key` changed socket.
@@ -429,6 +445,16 @@ impl ReplyPorts {
                     return;
                 }
                 None if index == 0 => return,
+                // What `make_room` would refuse is refused here, without the lock
+                // that keeps every reader and sender out.
+                None if !flight
+                    && map.len() >= self.capacity
+                    && self.nothing_to_go(map.len(), now)
+                    && !Self::connected(&self.paths.lock().unwrap(), &key) =>
+                {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -477,6 +503,24 @@ impl ReplyPorts {
         );
     }
 
+    /// How many entries a full table of `len` gives up at once.
+    fn share(len: usize) -> usize {
+        (len / EVICTION_SHARE).max(1)
+    }
+
+    /// Whether a search of the full table for an address that is no client's is
+    /// left out: less than a share of it is known to be without a connection, and
+    /// it was searched in this second already.
+    fn nothing_to_go(&self, len: usize, now: u32) -> bool {
+        self.spare.load(Ordering::Relaxed) < Self::share(len)
+            && self.searched.load(Ordering::Relaxed) == now.saturating_add(1)
+    }
+
+    /// Whether a connection is known at `key`.
+    fn connected(paths: &HashMap<SocketAddr, Weak<PathKick>>, key: &SocketAddr) -> bool {
+        paths.get(key).is_some_and(|kick| kick.strong_count() > 0)
+    }
+
     /// Makes room in a full table for the new address `key`, and returns whether
     /// there is room now. `flight` says that the address sent a verified first
     /// flight.
@@ -499,15 +543,11 @@ impl ReplyPorts {
         now: u32,
         flight: bool,
     ) -> bool {
-        let share = (map.len() / EVICTION_SHARE).max(1);
+        let share = Self::share(map.len());
         let paths = self.paths.lock().unwrap();
-        let connected =
-            |key: &SocketAddr| paths.get(key).is_some_and(|kick| kick.strong_count() > 0);
+        let connected = |key: &SocketAddr| Self::connected(&paths, key);
         let client = flight || connected(&key);
-        if !client
-            && self.spare.load(Ordering::Relaxed) < share
-            && self.searched.load(Ordering::Relaxed) == now.saturating_add(1)
-        {
+        if !client && self.nothing_to_go(map.len(), now) {
             return false;
         }
         self.searched
@@ -569,6 +609,12 @@ impl ReplyPorts {
     /// Datagrams from addresses without a connection that got no entry.
     pub(crate) fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Whether a connection is known at `remote`.
+    #[cfg(test)]
+    pub(crate) fn knows(&self, remote: SocketAddr) -> bool {
+        Self::connected(&self.paths.lock().unwrap(), &Self::key(remote))
     }
 }
 

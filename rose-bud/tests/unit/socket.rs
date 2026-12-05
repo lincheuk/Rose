@@ -847,19 +847,45 @@ fn the_reply_table_follows_a_connection_to_a_new_address() {
     // Heard at the new address before anybody said so: no kick.
     replies.heard_at(after, 1, 1);
     assert!(!kick.open());
-    replies.moved_to(before, after, &kick);
+    // An address nobody calls gone stays known.
+    replies.moved_to(None, after, &kick);
+    assert!(replies.knows(before) && replies.knows(after));
     replies.heard_at(after, 2, 2);
     assert!(kick.open());
-    assert_eq!(replies.paths.lock().unwrap().len(), 1);
 
     // The old address may belong to another connection by then: that one stays.
     let other = Arc::new(PathKick::default());
     replies.watch(before, &other);
     let third = addr("198.51.100.7:5000");
-    replies.moved_to(before, third, &kick);
+    replies.moved_to(Some(before), third, &kick);
     replies.heard_at(before, 1, 3);
     assert!(other.open());
     assert_eq!(replies.paths.lock().unwrap().len(), 3);
+    // An address of this connection that is gone is forgotten.
+    replies.moved_to(Some(after), third, &kick);
+    assert!(!replies.knows(after) && replies.knows(third));
+}
+
+/// quinn changes to an address before it has verified it, and anybody can write the
+/// address of another client on a recorded datagram: the connection known at an
+/// address keeps it for as long as it lives.
+#[test]
+fn a_connection_does_not_take_the_address_of_another() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let (moving, taken) = (addr("198.51.100.7:4000"), addr("203.0.113.5:6000"));
+    let (mover, victim) = (Arc::new(PathKick::default()), Arc::new(PathKick::default()));
+    replies.watch(moving, &mover);
+    replies.watch(taken, &victim);
+    replies.moved_to(None, taken, &mover);
+    replies.heard_at(taken, 1, 1);
+    assert!(victim.open() && !mover.open());
+
+    // Once that connection ended the address is free.
+    drop(victim);
+    replies.moved_to(None, taken, &mover);
+    replies.heard_at(taken, 2, 2);
+    assert!(mover.open());
 }
 
 #[test]

@@ -180,6 +180,65 @@ fn a_verified_first_flight_begins_a_connection_from_its_address_only() {
     assert!(!f.shared.begins(Shape::Short, &flight, remote));
 }
 
+/// The reply table knows a connection at its client's address and at the one before:
+/// quinn changes to an address it has not verified and comes back from it.
+#[tokio::test]
+async fn a_connection_is_known_at_its_address_and_the_one_before() {
+    let f = fixture();
+    let sockets = (0..2)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let socket = Arc::new(
+        BudSocket::listening(
+            sockets,
+            ReplyPorts::new(Duration::from_secs(60), 16),
+            Mask::new(f.shared.deployment.mask_key()),
+            f.shared.clone(),
+            Arc::new(SocketCounters::default()),
+        )
+        .unwrap(),
+    );
+    let replies = socket.replies().unwrap();
+    let at = |port: u16| SocketAddr::from(([198, 51, 100, 7], port));
+    let (first, second, third) = (at(4000), at(4001), at(4002));
+    let forged: SocketAddr = "203.0.113.77:9".parse().unwrap();
+    let kick = Arc::new(PathKick::default());
+    replies.watch(first, &kick);
+    let mut watch = PathWatch {
+        kick: kick.clone(),
+        socket: socket.clone(),
+        remote: first,
+        before: None,
+    };
+    let known = |addresses: [SocketAddr; 4]| addresses.map(|address| replies.knows(address));
+
+    // An address somebody wrote on a datagram of the client, and back.
+    watch.follow(forged);
+    assert_eq!(
+        known([first, forged, second, third]),
+        [true, true, false, false]
+    );
+    watch.follow(first);
+    assert_eq!(
+        known([first, forged, second, third]),
+        [true, true, false, false]
+    );
+    // The client moves, twice.
+    watch.follow(second);
+    assert_eq!(
+        known([first, forged, second, third]),
+        [true, false, true, false]
+    );
+    watch.follow(third);
+    assert_eq!(
+        known([first, forged, second, third]),
+        [false, false, true, true]
+    );
+    // The table ends with the connection.
+    drop((watch, kick));
+    assert_eq!(known([first, forged, second, third]), [false; 4]);
+}
+
 #[test]
 fn replay_under_another_connection_id() {
     let f = fixture();
