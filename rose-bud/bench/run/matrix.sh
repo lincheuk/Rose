@@ -15,6 +15,8 @@
 #   REPS        repetitions of the throughput and cpu parts (default 2)
 #   EXTRA_REPS  repetitions of the upload part and of the optional parts
 #               brutal, burst, compete and ceiling (default 1)
+#   BRUTAL_ROWS which groups of rows the brutal part runs
+#               (default "exact bidir link outside")
 #   SESSION     session name (default matrix-<timestamp>). Give the name of an
 #               earlier run together with its output file to add parts to it:
 #               the summary is rebuilt from every row of the session.
@@ -38,9 +40,25 @@
 #                                                            total about 2 h 05
 #
 # Optional parts (not in the default, EXTRA_REPS=1):
-#   brutal      Brutal outside its best case, 4 adapters x 2 tests:
-#               declared rate above and below the link, loss after
-#               the bottleneck, shallow queue                       = 27 min
+#   brutal      the rate-based senders looked at as such, in four
+#               groups of rows (BRUTAL_ROWS). A run is 26 s with a
+#               15 s steady window (30.5 s; 35.5 s on lossy rows at
+#               RTT 150 ms).
+#                 exact    is the offered rate the declared one:
+#                          declared 2 to 96 on a 100 Mbit/s link,
+#                          12 rows x 2 Brutal adapters x 30.5 s     = 12 min
+#                 bidir    download and upload together (tcp_bidir),
+#                          3 rows x 2 Brutal adapters x 30.5 s      =  3 min
+#                 link     declared = link, RTT 30/150, as tcp_down
+#                          (loss 0/1/5 %) and udp_load (loss 0/1 %):
+#                          320 s x (2 Brutal adapters + official
+#                          Hysteria once more with Bud's windows)   = 16 min
+#                 outside  Brutal outside its best case: declared
+#                          rate above and below the link, loss after
+#                          the bottleneck, shallow queue; 2 tests,
+#                          406 s x (4 adapters + official Hysteria
+#                          with Bud's windows)                      = 34 min
+#                                                            total about 1 h 05
 #   burst       time-correlated loss (20 ms fades, 200 ms outages),
 #               2 scenarios x 10 x 40.5 s                           = 14 min
 #   compete     proxied download against a direct kernel-TCP
@@ -60,6 +78,7 @@ ADAPTERS="${ADAPTERS:-direct-cubic,direct-bbr,hy2-official-bbr,hy2-official-brut
 REPS="${REPS:-2}"
 EXTRA_REPS="${EXTRA_REPS:-1}"
 PARTS="${PARTS:-throughput cpu upload cold udp overhead}"
+BRUTAL_ROWS="${BRUTAL_ROWS:-exact bidir link outside}"
 
 # A missing binary would otherwise only show up as failed runs at the end.
 if ! "$HERE/bench.py" check --adapters "$ADAPTERS"; then
@@ -119,26 +138,108 @@ for part in $PARTS; do
             run --tag overhead --tests overhead --rate 50 --queue-ms 5000 --rtt 20
             ;;
         brutal)
-            # The default parts show Brutal in its best case: the declared
-            # rate equals the bottleneck, loss sits ahead of the queue and
-            # the flow is alone. These rows leave that case. The damage shows
-            # in the drop tables and in the datagram latency under load, not
-            # in goodput, hence both tests. `--var` reaches every adapter
-            # but only the Brutal ones use the declared rate.
+            # The default parts show Brutal in its best case and through
+            # goodput only. These rows look at the sender itself: what it
+            # offers at the link's entrance against the rate it declared
+            # (the "offered over declared" tables), what the queue drops of
+            # it and what datagrams in the same tunnel go through. `--var`
+            # reaches every adapter but only the Brutal ones use the
+            # declared rate.
             subset="$(keep "$RATE_BASED")"
+            pair="$(keep '^(hy2-official-brutal|bud-brutal)$')"
+            official="$(keep '^hy2-official-brutal$')"
             [ -n "$subset" ] || { echo "matrix.sh: brutal: no matching adapter" >&2; continue; }
+            # brutal ADAPTERS OPTIONS...: rows for these adapters (none: skip).
             brutal() {
-                run --tag brutal --tests tcp_down,udp_load --rtt 150 --duration 26 --warmup 10 \
-                    --warmup-rtts 100 --reps "$EXTRA_REPS" --adapters "$subset" "$@"
+                [ -n "$1" ] || return 0
+                run --tag brutal --rate 100 --duration 26 --warmup 10 --warmup-rtts 100 \
+                    --reps "$EXTRA_REPS" --adapters "$1" "${@:2}"
             }
-            # Declared 100 Mbit/s on a 50 Mbit/s path.
-            brutal --rate 50 --loss 0,1 --var rate_down_mbit=100 --var rate_up_mbit=100
-            # Declared 50 Mbit/s on a 100 Mbit/s path.
-            brutal --rate 100 --loss 0 --var rate_down_mbit=50 --var rate_up_mbit=50
-            # Loss after the bottleneck: lost packets have used link capacity.
-            brutal --rate 100 --loss 1,5 --order queue-first
-            # A 10 ms queue instead of 100 ms.
-            brutal --rate 100 --loss 1 --queue-ms 10
+            # The same, and once more for official Hysteria alone with Bud's
+            # receive windows (16 MB per stream, 128 MB per connection, see
+            # rose-bud/src/config.rs) in place of its own 8 and 20 MB. Where
+            # the declared rate is at or above what the path carries, the
+            # windows decide how much a Brutal sender offers; only with
+            # equal ones do the two implementations face the same limit.
+            # Those runs form rows of their own (`hy_..._window=` in the
+            # extra column).
+            brutal_equal_windows() {
+                brutal "$@"
+                brutal "$official" "${@:2}" \
+                    --var hy_stream_window=16777216 --var hy_conn_window=134217728
+            }
+            for rows in $BRUTAL_ROWS; do
+                case "$rows" in
+                    exact)
+                        # Declared below the link, so nothing but the sender
+                        # limits the rate: the offered payload should be the
+                        # declared rate, at any rate and round-trip time, and
+                        # the queue should stay empty. Both Brutal adapters;
+                        # the others declare nothing.
+                        for mbit in 2 10; do
+                            brutal "$pair" --tests tcp_down --rtt 30,150 --loss 0 \
+                                --var rate_down_mbit=$mbit --var rate_up_mbit=$mbit
+                        done
+                        # A short path, where a window-based limit is weakest.
+                        # (Below about 10 ms the emulator's own stalls show in
+                        # latency figures; this row is read for its rate.)
+                        brutal "$pair" --tests tcp_down --rtt 4 --loss 0 \
+                            --var rate_down_mbit=20 --var rate_up_mbit=20
+                        # Just below the link, as download, as upload (the
+                        # client is the Brutal sender) and with datagrams in
+                        # the same tunnel.
+                        brutal "$pair" --tests tcp_down --rtt 30,150,250 --loss 0 \
+                            --var rate_down_mbit=96 --var rate_up_mbit=96
+                        brutal "$pair" --tests tcp_up,udp_load --rtt 150 --loss 0 \
+                            --var rate_down_mbit=96 --var rate_up_mbit=96
+                        # Random loss with room to make up for it: the
+                        # offered rate should be declared / (1 - loss).
+                        brutal "$pair" --tests tcp_down --rtt 30 --loss 1,5 \
+                            --var rate_down_mbit=50 --var rate_up_mbit=50
+                        ;;
+                    bidir)
+                        # Download and upload together, both Brutal: declared
+                        # 20 down, 1 up. Each sender's acknowledgements
+                        # travel with the other's paced data.
+                        brutal "$pair" --tests tcp_bidir --rtt 4,30 --loss 0 \
+                            --var rate_down_mbit=20 --var rate_up_mbit=1
+                        # No download rate declared (0), so the server sends
+                        # with BBR next to the client's Brutal upload at
+                        # 2 Mbit/s: a sender that is not Brutal depends on
+                        # how promptly the paced side acknowledges.
+                        brutal "$pair" --tests tcp_bidir --rtt 30 --loss 0 \
+                            --var rate_down_mbit=0 --var rate_up_mbit=2
+                        ;;
+                    link)
+                        # Declared = link, Brutal's best case and the row
+                        # behind the CPU figure at 100 Mbit/s (RTT 30 ms, no
+                        # loss). The declared rate is in payload terms and
+                        # the link counts whole packets, so an exact sender
+                        # overfills the queue by about 2 %.
+                        brutal_equal_windows "$pair" --tests tcp_down,udp_load --rtt 30,150 --loss 0,1
+                        brutal_equal_windows "$pair" --tests tcp_down --rtt 30,150 --loss 5
+                        ;;
+                    outside)
+                        # Brutal outside its best case, with the BBR adapters
+                        # for comparison. The damage shows in the drop tables
+                        # and in the datagram latency under load, not in
+                        # goodput, hence both tests.
+                        outside() { brutal_equal_windows "$subset" --tests tcp_down,udp_load --rtt 150 "$@"; }
+                        # Declared 100 Mbit/s on a 50 Mbit/s path.
+                        outside --rate 50 --loss 0,1 --var rate_down_mbit=100 --var rate_up_mbit=100
+                        # Declared 50 Mbit/s on a 100 Mbit/s path.
+                        outside --loss 0 --var rate_down_mbit=50 --var rate_up_mbit=50
+                        # Loss after the bottleneck: lost packets have used link capacity.
+                        outside --loss 1,5 --order queue-first
+                        # A 10 ms queue instead of 100 ms.
+                        outside --loss 1 --queue-ms 10
+                        ;;
+                    *)
+                        echo "matrix.sh: brutal: unknown group of rows '$rows'" >&2
+                        exit 2
+                        ;;
+                esac
+            done
             ;;
         burst)
             # Loss correlated in time, the same instants in both directions.

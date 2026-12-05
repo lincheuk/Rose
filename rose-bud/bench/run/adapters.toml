@@ -38,7 +38,11 @@
 #   password                    from [defaults]
 #   rate_down_mbit, rate_up_mbit, rate_down_bps, rate_up_bps
 #                               the emulated bottleneck of this run (or
-#                               --brutal-default-mbit when the link is unlimited)
+#                               --brutal-default-mbit when the link is unlimited).
+#                               The Brutal adapters declare the two `_mbit`
+#                               ones; the summary's "offered over declared"
+#                               tables are relative to them, so override those
+#                               (`--var rate_down_mbit=50`), not the `_bps` ones
 #   rtt_ms                      round-trip time of this run
 #   plus everything in `vars` and `--var`
 
@@ -111,7 +115,16 @@ description = "Official Hysteria 2, Brutal: client declares the bottleneck rate 
 requires = ["hysteria"]
 lazy = true
 socks = "127.0.0.1:${socks_port}"
-vars = { fast_open = "false" }
+# hy_stream_window, hy_conn_window: QUIC receive windows in bytes, per stream
+# and per connection, set on both ends, as initial and as maximum value (the
+# way Hysteria fills in its own defaults). The defaults here are Hysteria's
+# own, 8 MB and 20 MB. With the declared rate at the link rate and a
+# round-trip time of 150 ms these windows, not Brutal, limit what Hysteria
+# offers: it stays just below the declared rate even under random loss,
+# where Brutal's formula asks for more. Bud's windows are 16 MB and 128 MB;
+# to compare the two Brutal senders on equal terms run this adapter with
+#   --var hy_stream_window=16777216 --var hy_conn_window=134217728
+vars = { fast_open = "false", hy_stream_window = "8388608", hy_conn_window = "20971520" }
 
 [adapter.hy2-official-brutal.version]
 cmd = ["${bin}/hysteria", "version"]
@@ -128,6 +141,11 @@ auth:
   type: password
   password: ${password}
 ignoreClientBandwidth: false
+quic:
+  initStreamReceiveWindow: ${hy_stream_window}
+  maxStreamReceiveWindow: ${hy_stream_window}
+  initConnReceiveWindow: ${hy_conn_window}
+  maxConnReceiveWindow: ${hy_conn_window}
 """
 "client.yaml" = """
 server: ${server_ip}:${server_port}
@@ -138,6 +156,11 @@ tls:
 bandwidth:
   up: ${rate_up_mbit} mbps
   down: ${rate_down_mbit} mbps
+quic:
+  initStreamReceiveWindow: ${hy_stream_window}
+  maxStreamReceiveWindow: ${hy_stream_window}
+  initConnReceiveWindow: ${hy_conn_window}
+  maxConnReceiveWindow: ${hy_conn_window}
 socks5:
   listen: 127.0.0.1:${socks_port}
 lazy: true

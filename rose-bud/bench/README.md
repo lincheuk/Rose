@@ -107,8 +107,9 @@ One run is one (scenario, test, adapter, repetition). For each run
    and client (client namespace), waiting for each readiness check;
 5. snapshots link counters (SIGUSR1), process CPU times and the namespaces'
    UDP socket drop counters;
-6. runs the measurement tool in the client namespace; for a timed transfer it
-   also snapshots the link counters at both edges of the steady window;
+6. runs the measurement tool in the client namespace; for a timed transfer
+   (the `tcp_*` tests and the download of `udp_load`) it also snapshots the
+   link counters at both edges of the steady window;
 7. snapshots again and computes the differences;
 8. stops client, server, sink and emulator (SIGTERM, then SIGKILL), checks that
    no process is left in either namespace (`leaked_pids` in the row, anything
@@ -296,6 +297,7 @@ Tests offered by the runner (`--tests`):
 | `tcp_down` | download for `--duration` s | steady and overall goodput, time to 90 %, tail-drop share, proxy and machine CPU s/GB |
 | `tcp_up` | upload for `--duration` s | same, measured at the sink |
 | `tcp_compete` | a download through the adapter and a direct kernel-TCP download, started together over the same bottleneck | both goodputs, the proxied flow's share |
+| `tcp_bidir` | a download and an upload through the adapter, started together | both goodputs, and per direction what the sender offered against its declared rate |
 | `cold` | `--cold-n` cold starts | first/second exchange ms and RTT multiples |
 | `udp` | 100- and 1200-byte probes at 50 pps on an idle link | loss, p50/p99, wire overhead per probe |
 | `udp_load` | the same probes during a download through the same path | loss, p50/p99, the download's goodput |
@@ -305,6 +307,18 @@ The competing flow of `tcp_compete` uses the namespaces' kernel congestion
 control: the adapter's `tcp_cc` (`cubic` for every adapter that is not
 itself kernel TCP), or `--tcp-cc`, which for the kernel-TCP adapters
 (`direct-*`, `rose-snell-*`) also changes the tunnel.
+
+`tcp_bidir` loads both directions of one tunnel at once. Each sender's
+acknowledgements then travel next to the other sender's data, so a sender
+that holds acknowledgements back while it paces its own data, or one that
+sends them on top of its rate, shows here and in no one-way test: as a
+download below its rate, or as an upload direction above it. The row's data
+direction is the download; the upload's figures are reported next to it
+(`result.upload`, `derived.upload_*`). Give the two directions different
+declared rates with `--var rate_down_mbit=20 --var rate_up_mbit=1`; with
+`--var rate_down_mbit=0` the Brutal adapters declare no download rate and
+their servers fall back to BBR, which puts a sender that is not Brutal next
+to a paced upload.
 
 `--warmup-rtts N` lengthens the warm-up of lossy scenarios (random, burst or
 time-correlated loss) to at least N round trips and the run by the same
@@ -350,18 +364,21 @@ scenario        every parameter: rtt_ms, delay_up/down_ms, loss_up/down_pct,
                 outage, order, seed, duration_s, warmup_s, streams, udp_pps,
                 udp_sizes, tcp_cc, rt_prio, txqueuelen (as used), adapter_vars, ...
 linkemu_args    the exact emulator command line
-result          the tools' JSON (load / compete / udp[] / cold / overhead)
+result          the tools' JSON (load / compete / upload / udp[] / cold /
+                overhead)
 derived         payload_bytes, wire_bytes_*, sent_bytes_per_payload_byte,
                 queue_drop_ratio, oversending, link_utilisation,
-                above_link_ceiling, link_steady_wire_mbps, proxy_cpu_s_per_gb,
-                machine_cpu_s_per_gb, cpu_comparable, tun_drops,
-                stall_idle_frac, stall_long_count, link_clean,
-                compete_share, *_rtts, overhead figures
+                above_link_ceiling, link_steady_wire_mbps,
+                offered_payload_mbps, offered_over_declared,
+                steady_queue_drop_ratio (and upload_* of the three for
+                tcp_bidir), proxy_cpu_s_per_gb, machine_cpu_s_per_gb,
+                cpu_comparable, tun_drops, stall_idle_frac, stall_long_count,
+                link_clean, compete_share, *_rtts, overhead figures
 cpu             server_s, client_s, linkemu_s, sink_s, tools_s, host_busy_frac,
                 host_busy_s, other_busy_frac
 link            counter differences of both directions over the measurement
-link_window     the same over the steady window of a timed transfer, and its
-                exact length in seconds
+link_window     the same over the steady window of a timed transfer (tcp_*,
+                udp_load), and its exact length in seconds
 link_final      queue limit, largest packet, lateness histogram, TUN drops,
                 stall counters, the emulator's scheduling (rt_prio, txqueuelen)
 udp_socket_drops   per namespace: datagrams dropped at full socket buffers
@@ -429,6 +446,42 @@ goodput, and the wire rate the bottleneck delivered during the steady window
 (bounded by the link rate: it shows how full the link was, and it is not
 goodput, since headers, retransmissions and duplicates are in it).
 
+**The sender's rate is read at the link's entrance.** Goodput is counted
+behind the bottleneck and in bytes of the proxied connection, so it cannot
+say whether a sender that was told a rate holds it. For every row with a
+steady window the summary therefore also prints, for the data direction:
+
+- *Offered UDP payload* (`offered_payload_mbps`): the UDP packets the
+  emulator received from the sender during the steady window, before loss
+  and queue, less 28 bytes of IPv4 and UDP header each, per second of the
+  window. This is the quantity Brutal's rate is defined in. It is absent
+  for a tunnel that is not carried by UDP, and the direct flow of
+  `tcp_compete` is not part of it.
+- *Offered over declared* (`offered_over_declared`): the same divided by the
+  rate the Brutal adapters were told for that direction, which is the
+  bottleneck rate unless the row's `extra` column carries
+  `rate_down_mbit=`/`rate_up_mbit=`. An exact Brutal sender reads 1.0000
+  without loss and `1 / (1 - loss)` where it makes up for random loss
+  (1.0101 at 1 %, 1.0526 at 5 %), provided nothing else holds it back: with
+  the declared rate at or above what the path carries, flow control can
+  (see the receive windows under Known limitations), and so can an
+  application that does not deliver. For adapters that declare no rate the
+  column only relates what they offered to the same number. The window
+  resolves about one packet in all it saw: 0.06 % at 2 Mbit/s and 10 s.
+- *Tail drops during the steady window* (`steady_queue_drop_ratio`): the
+  share the queue dropped of what the sender offered in the window. The
+  table under the goodput covers the whole run, start-up included, where
+  most senders overshoot once; this one says what the sender does once it
+  has settled.
+- *Largest backlog of the bottleneck queue*, in kB
+  (`link_final.<direction>.backlog_peak_bytes`): how far the queue ever
+  filled, over the life of the run's emulator. A sender that paces below
+  the link rate fills it no further than its own bursts (official Hysteria
+  in recorded runs: 13 kB declared 2 Mbit/s, 60 to 72 kB declared 96, on a
+  100 Mbit/s link).
+
+`tcp_bidir` prints the four for the upload direction as well.
+
 **Precision is stated.** A throughput table whose cells rest on fewer than 3
 repetitions or a steady window under 30 s says so. Goodput is counted where
 the application receives it, in one-second bins. A reliable stream releases
@@ -480,7 +533,7 @@ Implemented:
 |---|---|---|---|
 | `direct-cubic`, `direct-bbr` | none | none | kernel TCP end to end; the ceiling for any TCP-based proxy on this leg |
 | `hy2-official-bbr` | official Hysteria 2 | official Hysteria 2 | no bandwidth declared, so both sides use BBR |
-| `hy2-official-brutal` | official Hysteria 2 | official Hysteria 2 | client declares `${rate_up_mbit}`/`${rate_down_mbit}` = the emulated bottleneck |
+| `hy2-official-brutal` | official Hysteria 2 | official Hysteria 2 | client declares `${rate_up_mbit}`/`${rate_down_mbit}` = the emulated bottleneck; QUIC receive windows on both ends from `${hy_stream_window}`/`${hy_conn_window}`, by default Hysteria's own 8 MB and 20 MB |
 | `rose-hy2` | `rose` with a `hysteria2` inbound | official Hysteria 2 | quinn's default congestion control |
 | `rose-snell-cubic`, `rose-snell-bbr` | `rose` with a `snell` v5 inbound | opensnell `snell-client` | kernel TCP carries the tunnel; TCP tests only (`udp = false`) |
 | `bud-cubic`, `bud-bbr`, `bud-brutal` | `rose` with a `bud` inbound | `bud-client` (SOCKS5: TCP CONNECT and UDP ASSOCIATE) | one adapter per congestion control, set on both sides; lazy client (its first request opens the tunnel and rides in the first datagram); `bud-brutal` declares `${rate_up_mbit}`/`${rate_down_mbit}` = the emulated bottleneck |
@@ -490,8 +543,15 @@ Template variables can be overridden per invocation with
 client, `--var snell_reuse=true` for the Snell client,
 `--var bud_extra=--fast-open` (or `--no-zero-rtt`) for `bud-client`, and
 `--var rate_down_mbit=50 --var rate_up_mbit=50` to make the Brutal adapters
-declare a rate other than the bottleneck. Overrides are part of the scenario
-and show in the `extra` column of every table.
+declare a rate other than the bottleneck, and
+`--var hy_stream_window=16777216 --var hy_conn_window=134217728` to run
+`hy2-official-brutal` with Bud's receive windows instead of its own.
+Overrides are part of the scenario and show in the `extra` column of every
+table, for every adapter of the invocation whether it uses the variable or
+not: run an override that concerns one adapter with that adapter alone, or
+its neighbours' runs land in a row of their own as well. A misspelt name is
+not an error (the adapter runs with its default), so check the generated
+files in the run's log directory when adding one.
 
 Notes on the Bud adapters:
 
@@ -500,9 +560,10 @@ Notes on the Bud adapters:
   and had 47 to 48 % of its packets tail-dropped (`!oversend`). Its goodput
   must not be quoted without the drop column next to it, and it is not an
   equivalent of Hysteria's BBR.
-- `bud-brutal` is a window-based approximation of Brutal (see
-  `rose-bud/PROTOCOL.md`); `hy2-official-brutal` is its like-for-like
-  counterpart, not `hy2-official-bbr`.
+- `bud-brutal` paces its rate as Hysteria's Brutal does (section 17 of
+  `rose-bud/PROTOCOL.md` lists what remains different);
+  `hy2-official-brutal` is its like-for-like counterpart, not
+  `hy2-official-bbr`.
 - The key pair in `adapters.toml` is test material for the emulated link.
 
 ### Adding an adapter
@@ -520,7 +581,7 @@ yet; `bench.py check` and `matrix.sh` reject it. Check a new adapter with
 
 ```sh
 ./bench.py check --adapters NAME
-./bench.py run --adapters NAME --tests tcp_down,tcp_up,cold,udp,udp_load,overhead --duration 10
+./bench.py run --adapters NAME --tests tcp_down,tcp_up,tcp_bidir,cold,udp,udp_load,overhead --duration 10
 ```
 
 ## The matrix
@@ -553,11 +614,46 @@ them later into the same session with `SESSION=<name> PARTS=... ./matrix.sh
 
 | Part | What it adds | Budget (`EXTRA_REPS=1`) |
 |---|---|---|
-| `brutal` | Brutal outside its best case, for the two Brutal and the two BBR proxy adapters, as `tcp_down` and `udp_load`: declared 100 on a 50 Mbit/s path (loss 0, 1 %), declared 50 on a 100 Mbit/s path, loss after the bottleneck (`queue-first`, 1 and 5 %), a 10 ms queue | 27 min |
+| `brutal` | the rate-based senders looked at as such, in four groups of rows (below) | 65 min |
 | `burst` | time-correlated loss for all adapters: 1 % of the time as 20 ms fades, and a 200 ms outage every 5 s (20 s steady window = four periods) | 14 min |
 | `compete` | `tcp_compete` for all adapters, against kernel CUBIC and against kernel BBR | 12 min |
 | `ceiling` | unlimited link: what each adapter pushes on this machine (not a clean CPU ceiling, see Known limitations) | 4 min |
 | `precision` | the four rate-based proxy adapters at RTT 100 ms, loss 0 and 2 %, 30 s windows, 5 repetitions | 29 min |
+
+The `brutal` part runs on a 100 Mbit/s link with a 100 ms queue unless a
+row says otherwise, 26 s per run with a 15 s steady window, and is read
+mostly from the "offered over declared", steady-window tail-drop and backlog
+tables. `BRUTAL_ROWS` selects groups (default: all four):
+
+| Group | Rows | Adapters | Budget |
+|---|---|---|---|
+| `exact` | declared below the link, where only the sender limits the rate: `tcp_down` declared 2 and 10 (RTT 30, 150 ms), 20 (RTT 4 ms), 96 (RTT 30, 150, 250 ms); `tcp_up` and `udp_load` declared 96 (RTT 150 ms); `tcp_down` declared 50 with 1 and 5 % loss (RTT 30 ms) | the two Brutal adapters | 12 min |
+| `bidir` | `tcp_bidir` declared 20 down and 1 up (RTT 4, 30 ms); declared 2 up and no download rate, so the server sends with BBR (RTT 30 ms) | the two Brutal adapters | 3 min |
+| `link` | declared = link, RTT 30 and 150 ms: `tcp_down` with loss 0, 1, 5 %, `udp_load` with loss 0, 1 % | the two Brutal adapters, and official Hysteria once more with Bud's receive windows | 16 min |
+| `outside` | Brutal outside its best case, as `tcp_down` and `udp_load` at RTT 150 ms: declared 100 on a 50 Mbit/s path (loss 0, 1 %), declared 50 on a 100 Mbit/s path, loss after the bottleneck (`queue-first`, 1 and 5 %), a 10 ms queue | the two Brutal and the two BBR proxy adapters, and official Hysteria once more with Bud's receive windows | 34 min |
+
+Official Hysteria appears twice in `link` and `outside` because, with the
+declared rate at or above what the path carries, its receive windows decide
+how much it offers (see Known limitations). The runs with Bud's windows
+form rows of their own, marked `hy_conn_window=134217728
+hy_stream_window=16777216` in the `extra` column; compare `bud-brutal` with
+those, and read the row with Hysteria's defaults as what a stock
+installation does. CPU per GB of the two Brutal adapters at 100 Mbit/s
+comes from the `link` row at RTT 30 ms without loss; rows that did not fill
+the link are left out of the CPU tables, their `proxy_cpu_s_per_gb` is in
+the raw row.
+
+To judge a change to Bud's Brutal, run the part once per build, each build
+in its own `$BENCH_HOME`, with three repetitions and nothing else on the
+machine:
+
+```sh
+ADAPTERS=hy2-official-brutal,bud-brutal EXTRA_REPS=3 PARTS="brutal ceiling" ./matrix.sh
+```
+
+(about 2 h 40 min: without the BBR adapters `outside` is 20 min per
+repetition.) Rows with the declared rate below the link leave the link idle
+by design, so a `!stall` flag there says little.
 
 Compared with the first version of the matrix (eight adapters, 107 min), the
 default was re-cut to stay near two hours with ten adapters and RTT-scaled
@@ -867,8 +963,9 @@ on the per-datagram overhead.
   sink over loopback, with no delay or loss. Real targets add their own.
 - **One flow per run** unless `--streams` is raised or the test is
   `tcp_compete` (one competing kernel-TCP flow, started at the same time, in
-  the same direction). There is no test with many short connections, with
-  several competing flows or with a late-joining one.
+  the same direction) or `tcp_bidir` (one upload through the same tunnel).
+  There is no test with many short connections, with several competing
+  flows or with a late-joining one.
 - **Loss model.** The default is independent loss ahead of the bottleneck,
   the placement most favourable to senders that compensate for loss: what
   they add is discarded before it can occupy the link. `order=queue-first`
@@ -896,21 +993,34 @@ on the per-datagram overhead.
   (about 1 %): counters are read while data is in flight. Use the `overhead`
   test, and only rows it marks clean.
 - **Hysteria defaults.** Receive windows are left at Hysteria's defaults
-  (8 MB stream, 20 MB connection). They do not bind at 100 Mbit/s and 250 ms.
-  `fastOpen` is off by default, as shipped; it changes cold-start results by
-  one round trip (`--var fast_open=true`).
+  (8 MB stream, 20 MB connection; Bud's are 16 MB and 128 MB). They are
+  part of what is compared wherever a Brutal sender is told a rate at or
+  above what the path carries: at 100 Mbit/s declared on a 100 Mbit/s
+  link, RTT 150 ms and 1 % loss, official Hysteria offered just under the
+  declared rate with its own windows, and several per cent more, with the
+  tail drops and the datagram loss that go with it, once it was given
+  Bud's (single runs). There its low drop share is a property of its flow
+  control, not of its Brutal. `hy2-official-brutal` takes the windows from
+  `--var hy_stream_window=` / `hy_conn_window=`, and the `brutal` part of
+  the matrix runs it both ways. With the declared rate below the link the
+  default windows did not bind in the recorded runs (Hysteria offered
+  0.9997 of a declared 96 Mbit/s at RTT 150 ms). `fastOpen` is off by
+  default, as shipped; it changes cold-start results by one round trip
+  (`--var fast_open=true`).
 - **Brutal is measured in its best case by default.** Both Brutal adapters
   are told exactly the bottleneck rate, loss sits ahead of the queue and the
   flow is alone: the one configuration in which a fixed-rate sender fills
   the link and is not seen to hurt anyone. Even there it keeps the queue
   full (the declared rate is in payload terms, the link counts whole IP
   packets, so it overshoots by about 2 %), which shows as one queue of extra
-  delay for datagrams in the same tunnel. Outside it, in a small-scale
-  reproduction with Bud's Brutal (4 Mbit/s link, 60 ms RTT), declaring twice
-  the link rate left goodput unchanged while the sender put 2.35 times the
-  link rate on the wire, lost 57 % of its packets at the queue and 35 % of
-  the datagrams sharing the tunnel; with loss after the bottleneck it sent
-  about 1.2 times the declared rate. The `brutal` part of the matrix
+  delay for datagrams in the same tunnel. Outside it, a sender that is told
+  twice what the link carries reads the excess as loss and raises its rate
+  to 1.25 times the declared one, 2.5 times the link rate: the test
+  `brutal_never_sends_more_than_a_quarter_above_a_wrong_rate` of the crate
+  (Bud's Brutal, 2.5 Mbit/s link, 30 ms RTT) measures that rate on the wire
+  and about 59 % of the packets dropped at the queue. With loss after the
+  bottleneck the rate goes up to 1.25 times the declared one as well. The
+  `brutal` part of the matrix
   measures these cases (`--var rate_down_mbit=`, `--order queue-first`,
   `--queue-ms 10`), with `udp_load` because the damage is in loss and
   latency, not in goodput. Neither implementation lowers its rate when the

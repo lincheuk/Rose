@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import re
 import tomllib
+import types
 import unittest
 from pathlib import Path
 
@@ -79,6 +80,30 @@ def load_row(adapter="bud-cubic", steady=96.4, sc=None, down=None, up=None, seri
     row.update(extra)
     bench.derive(row, test, sc)
     return row
+
+
+def window(seconds: float, down: tuple = (0, 0), up: tuple = (0, 0), tcp: bool = False,
+           down_drops: int = 0) -> dict:  # fmt: skip
+    """A `link_window`: (packets, bytes) the emulator received per direction
+    during the steady window, all UDP unless `tcp`."""
+    out: dict = {"seconds": seconds}
+    for name, (packets, size) in (("down", down), ("up", up)):
+        kind, other = ("tcp", "udp") if tcp else ("udp", "tcp")
+        out[name] = {
+            "rx_packets": packets, "rx_bytes": size,
+            f"rx_{kind}_packets": packets, f"rx_{kind}_bytes": size,
+            f"rx_{other}_packets": 0, f"rx_{other}_bytes": 0,
+            "fwd_packets": packets, "fwd_bytes": size,
+            "drop_queue_packets": down_drops if name == "down" else 0,
+        }  # fmt: skip
+    return out
+
+
+def declared(down, up=None, **over) -> dict:
+    """A scenario in which the Brutal adapters were told other rates than
+    the 100 Mbit/s bottleneck."""
+    up = down if up is None else up
+    return scenario(adapter_vars={"rate_down_mbit": str(down), "rate_up_mbit": str(up)}, **over)
 
 
 def failed_row(adapter, sc=None, test="tcp_down", session="s1", rep=2, version="0.1.0",
@@ -473,6 +498,330 @@ class CompetingFlow(unittest.TestCase):
         self.assertEqual(bench.collect_error({"compete": {"error": "boom"}}), "compete: boom")
 
 
+class OfferedRate(unittest.TestCase):
+    """What a sender put on the link against the rate it declared."""
+
+    # Steady windows of two recorded runs, declared 2 Mbit/s on a 100 Mbit/s
+    # link at RTT 30 ms: official Hysteria, and Bud while its Brutal was a
+    # congestion window only.
+    OFFICIAL = window(9.9999, down=(1785, 2548423), up=(893, 53696))
+    WINDOW_ONLY = window(10.0, down=(2801, 4145480), up=(1345, 90454))
+
+    def rows(self):
+        sc = declared(2, rtt_ms=30.0)
+        quiet = link_side(rx_packets=2858, rx_bytes=4067040, fwd_packets=2858,
+                          fwd_bytes=4064102, drop_queue_packets=0)  # fmt: skip
+        return [
+            load_row("hy2-official-brutal", steady=1.964, sc=sc, payload=3901656, down=quiet,
+                     link_window=self.OFFICIAL,
+                     link_final={"down": {"backlog_peak_bytes": 13080}, "up": {}}),
+            load_row("bud-brutal", steady=3.2, sc=sc, payload=6368530, down=quiet,
+                     link_window=self.WINDOW_ONLY,
+                     link_final={"down": {"backlog_peak_bytes": 13320}, "up": {}}),
+        ]  # fmt: skip
+
+    def test_recorded_rows(self):
+        official, window_only = self.rows()
+        d = official["derived"]
+        # (2548423 - 28 * 1785) * 8 / 9.9999 s
+        self.assertAlmostEqual(d["offered_payload_mbps"], 1.9988, places=4)
+        self.assertAlmostEqual(d["offered_over_declared"], 0.9994, places=4)
+        self.assertEqual(d["steady_queue_drop_ratio"], 0.0)
+        self.assertAlmostEqual(window_only["derived"]["offered_over_declared"], 1.6268, places=4)
+        # Goodput is not the figure: it is counted in payload of the proxied
+        # connection and behind the bottleneck.
+        self.assertLess(official["result"]["load"]["goodput_steady_mbps"] / 2, 0.985)
+        digest = bench.one_line(official)
+        self.assertIn("offered 1.999 Mbit/s of UDP payload (0.9994 of declared)", digest)
+
+    def test_summary_tables(self):
+        text = bench.summarize_rows(self.rows())
+        titles = [ln for ln in text.splitlines() if ln.startswith("### ")]
+        # Goodput, then the two whole-run figures, then the sender's rate.
+        self.assertTrue(titles[3].startswith("### Offered UDP payload during the steady window"))
+        self.assertTrue(titles[4].startswith("### Offered UDP payload over the declared rate"))
+        self.assertTrue(titles[5].startswith("### Packets tail-dropped at the bottleneck during"))
+        self.assertTrue(titles[6].startswith("### Largest backlog of the bottleneck queue"))
+        ratio = cells(table_of(text, "Offered UDP payload over the declared rate"))
+        self.assertEqual(ratio[0][-2:], ["hy2-official-brutal", "bud-brutal"])
+        self.assertEqual(ratio[2][5], "rate_down_mbit=2 rate_up_mbit=2")
+        self.assertEqual(ratio[2][-2:], ["0.9994 n=1", "1.6268 n=1"])
+        offered = cells(table_of(text, "Offered UDP payload during the steady window"))
+        self.assertEqual(offered[2][-2:], ["1.999 n=1", "3.254 n=1"])
+        drops = cells(table_of(text, "Packets tail-dropped at the bottleneck during"))
+        self.assertEqual(drops[2][-2:], ["0.00 n=1", "0.00 n=1"])
+        backlog = cells(table_of(text, "Largest backlog of the bottleneck queue"))
+        self.assertEqual(backlog[2][-2:], ["13.1 n=1", "13.3 n=1"])
+        self.assertIn("1 / (1 - loss)", text)
+
+    def test_the_declared_rate_of_a_row(self):
+        row = load_row("bud-brutal")
+        # Nothing overridden: the bottleneck, per direction.
+        self.assertEqual(bench.declared_mbit(row), 100.0)
+        asym = load_row("bud-brutal", sc=scenario(rate_up_mbit=20.0))
+        self.assertEqual(bench.declared_mbit(asym, "up"), 20.0)
+        self.assertEqual(bench.declared_mbit(asym, "down"), 100.0)
+        # --var wins, per direction, and the row's own direction is the default.
+        over = load_row("bud-brutal", sc=declared(50, 5))
+        self.assertEqual(bench.declared_mbit(over), 50.0)
+        self.assertEqual(bench.declared_mbit(over, "up"), 5.0)
+        up = load_row("bud-brutal", sc=declared(50, 5), test="tcp_up")
+        self.assertEqual(bench.declared_mbit(up), 5.0)
+        # An unlimited link: what --brutal-default-mbit said.
+        free = scenario(rate_mbit=0.0, rate_up_mbit=0.0, rate_down_mbit=0.0)
+        self.assertEqual(bench.declared_mbit(load_row("bud-brutal", sc=free)), 1000.0)
+        # The same rule gives the template variables their values.
+        self.assertEqual(bench.link_rate_variable(free, "down"), 1000.0)
+        self.assertEqual(bench.link_rate_variable(scenario(rate_up_mbit=20.0), "up"), 20.0)
+        # Declared 0 is "no rate declared": there is nothing to relate to.
+        none = load_row("bud-brutal", sc=declared(0, 2), link_window=self.OFFICIAL)
+        self.assertIsNone(bench.declared_mbit(none))
+        self.assertNotIn("offered_over_declared", none["derived"])
+        self.assertAlmostEqual(none["derived"]["offered_payload_mbps"], 1.9988, places=4)
+        self.assertIn("offered 1.999 Mbit/s of UDP payload;", bench.one_line(none) + ";")
+
+    def test_loss_and_queue_drops_do_not_lower_the_offered_rate(self):
+        # Packets are counted where they enter the link. 110 Mbit/s offered
+        # into a 100 Mbit/s link for 10 s: 9 % tail-dropped, still 1.1.
+        packets = 98214
+        row = load_row("bud-brutal", link_window=window(
+            10.0, down=(packets, 137_500_000 + 28 * packets), down_drops=8929))  # fmt: skip
+        self.assertAlmostEqual(row["derived"]["offered_over_declared"], 1.1, places=5)
+        self.assertAlmostEqual(row["derived"]["steady_queue_drop_ratio"], 0.09091, places=5)
+        # The whole-run share (start-up included) is a different figure.
+        self.assertAlmostEqual(row["derived"]["queue_drop_ratio"], 0.0194, places=4)
+        text = bench.summarize_rows([row])
+        self.assertEqual(cells(table_of(text, "Packets tail-dropped at the bottleneck during"))[2][-1],
+                         "9.09 n=1")  # fmt: skip
+        self.assertEqual(cells(table_of(text, "Packets tail-dropped at the bottleneck, %"))[2][-1],
+                         "1.9 n=1")  # fmt: skip
+
+    def test_upload_rows_use_the_uplink(self):
+        row = load_row("bud-brutal", test="tcp_up", sc=declared(96), link_window=window(
+            10.0, down=(40000, 2_400_000), up=(85000, 120_000_000 + 28 * 85000)))  # fmt: skip
+        self.assertEqual(row["derived"]["data_direction"], "up")
+        self.assertAlmostEqual(row["derived"]["offered_payload_mbps"], 96.0)
+        self.assertAlmostEqual(row["derived"]["offered_over_declared"], 1.0)
+
+    def test_only_udp_tunnels_have_the_figure(self):
+        # Kernel TCP end to end: no UDP packet, no 28-byte header to take off.
+        tcp = load_row("direct-cubic", version=None, link_window=window(
+            9.0, down=(80000, 112_500_000), tcp=True))  # fmt: skip
+        self.assertIsNone(bench.offered_payload_mbps(tcp))
+        self.assertNotIn("offered_payload_mbps", tcp["derived"])
+        self.assertNotIn("offered", bench.one_line(tcp))
+        # The wire-rate figure of the same window is still there.
+        self.assertEqual(tcp["derived"]["link_steady_wire_mbps"], 100.0)
+        quic = load_row("bud-brutal", link_window=window(9.0, down=(80000, 112_500_000)))
+        text = bench.summarize_rows([tcp, quic])
+        ratio = cells(table_of(text, "Offered UDP payload over the declared rate"))
+        self.assertEqual(ratio[2][-2], "-")
+        self.assertEqual(ratio[2][-1], "0.9801 n=1")
+        # udp_load without a proxy: the download is kernel TCP and the only
+        # UDP in its direction are the echoes of the probes.
+        probes = window(9.0, down=(900, 610_000))
+        probes["down"].update(rx_packets=80900, rx_bytes=113_110_000, rx_tcp_packets=80000,
+                              rx_tcp_bytes=112_500_000)  # fmt: skip
+        direct = load_row("direct-bbr", version=None, test="udp_load", link_window=probes)
+        self.assertIsNone(bench.offered_payload_mbps(direct))
+        # A row without a steady window (or from a runner that did not
+        # bracket one) has no figure, and a summary of such rows no table.
+        plain = load_row("bud-brutal")
+        self.assertIsNone(bench.offered_payload_mbps(plain))
+        self.assertEqual(table_of(bench.summarize_rows([plain]), "Offered UDP payload"), [])
+
+    def test_a_competing_kernel_flow_is_not_counted_as_offered(self):
+        # tcp_compete: the tunnel's datagrams and a direct TCP flow share
+        # the direction. Only the tunnel was told a rate.
+        mixed = window(10.0, down=(50000, 62_500_000 + 28 * 50000))
+        mixed["down"].update(rx_packets=90000, rx_bytes=123_900_000, rx_tcp_packets=40000,
+                             rx_tcp_bytes=60_000_000)  # fmt: skip
+        row = load_row("bud-brutal", test="tcp_compete", link_window=mixed)
+        row["result"]["compete"] = {"mode": "download", "bytes": 70_000_000,
+                                    "goodput_steady_mbps": 46.0}  # fmt: skip
+        bench.derive(row, "tcp_compete", row["scenario"])
+        self.assertAlmostEqual(row["derived"]["offered_payload_mbps"], 50.0)
+        self.assertAlmostEqual(row["derived"]["offered_over_declared"], 0.5)
+        # Also when the direct flow took the larger part of the link.
+        mixed["down"].update(rx_tcp_packets=60000, rx_tcp_bytes=90_000_000)
+        self.assertAlmostEqual(bench.offered_payload_mbps(row), 50.0)
+
+
+class BothDirections(unittest.TestCase):
+    """tcp_bidir: a download and an upload through the same proxy."""
+
+    # Recorded run of official Hysteria, declared 20 down and 1 up.
+    WINDOW = window(6.0, down=(10710, 15297635), up=(5224, 893693))
+
+    def row(self, **extra):
+        row = load_row(
+            "hy2-official-brutal", steady=19.634, test="tcp_bidir", payload=24234518,
+            sc=declared(20, 1, rtt_ms=30.0, duration_s=10, warmup_s=3), link_window=self.WINDOW,
+            down=link_side(rx_packets=17884, rx_bytes=25307542, fwd_packets=17884,
+                           fwd_bytes=25307542, drop_queue_packets=0),
+            link_final={"down": {"backlog_peak_bytes": 13080}, "up": {"backlog_peak_bytes": 8946}},
+            **extra)  # fmt: skip
+        row["result"]["upload"] = {
+            "mode": "upload", "bytes": 954465, "bytes_total": 1217721, "goodput_mbps": 0.764,
+            "goodput_steady_mbps": 0.766,
+        }  # fmt: skip
+        bench.derive(row, "tcp_bidir", row["scenario"])
+        return row
+
+    def test_it_is_a_bulk_test_with_a_steady_window(self):
+        self.assertIn("tcp_bidir", bench.TESTS)
+        self.assertIn("tcp_bidir", bench.BULK_TESTS)
+        self.assertEqual(bench.run_label(scenario(), "tcp_bidir"), "15 s, steady 5-14")
+        unlimited = scenario(rate_mbit=0.0, rate_up_mbit=0.0, rate_down_mbit=0.0,
+                             rt_prio=None, txqueuelen=0)  # fmt: skip
+        self.assertEqual(bench.link_scheduling(unlimited, "tcp_bidir"), (0, 10000))
+
+    def test_each_direction_against_its_own_declared_rate(self):
+        d = self.row()["derived"]
+        self.assertEqual(d["data_direction"], "down")
+        self.assertAlmostEqual(d["offered_payload_mbps"], 19.997, places=3)
+        self.assertAlmostEqual(d["offered_over_declared"], 0.99985, places=5)
+        # (893693 - 28 * 5224) * 8 / 6 s against the declared 1 Mbit/s. The
+        # acknowledgements of the download are part of what the client sent.
+        self.assertAlmostEqual(d["upload_offered_payload_mbps"], 0.9966, places=4)
+        self.assertAlmostEqual(d["upload_offered_over_declared"], 0.99656, places=5)
+        self.assertEqual(d["upload_steady_queue_drop_ratio"], 0.0)
+        # The link counters of the data direction hold the download only;
+        # the proxy worked for both transfers.
+        self.assertEqual(d["payload_bytes"], 24234518)
+        self.assertAlmostEqual(d["proxy_cpu_s_per_gb"], 5.24 / 0.025452239, places=2)
+        self.assertAlmostEqual(d["machine_cpu_s_per_gb"], 12.3 / 0.025452239, places=2)
+        # A row of one transfer has no upload figures.
+        self.assertFalse([k for k in load_row("a", link_window=self.WINDOW)["derived"]
+                          if k.startswith("upload_")])  # fmt: skip
+
+    def test_digest_and_summary(self):
+        row = self.row()
+        digest = bench.one_line(row)
+        self.assertIn("goodput 19.634 Mbit/s steady", digest)
+        self.assertIn("upload alongside 0.766 Mbit/s steady, offered 0.997 Mbit/s of UDP payload "
+                      "(0.9966 of declared)", digest)  # fmt: skip
+        self.assertIn("; offered 19.997 Mbit/s of UDP payload (0.9999 of declared)", digest)
+        text = bench.summarize_rows([row])
+        self.assertIn("## TCP download and upload together through the adapter", text)
+        down = cells(table_of(text, "Download: steady goodput"))
+        self.assertEqual(down[2][:6], ["100", "30", "0", "100", "10 s, steady 3-9",
+                                       "rate_down_mbit=20 rate_up_mbit=1"])  # fmt: skip
+        self.assertEqual(down[2][-1], "19.6 n=1")
+        self.assertEqual(cells(table_of(text, "Upload: steady goodput"))[2][-1], "0.766 n=1")
+        self.assertEqual(
+            cells(table_of(text, "Offered UDP payload over the declared rate (data direction)"))[2][-1],
+            "0.9999 n=1")  # fmt: skip
+        self.assertEqual(
+            cells(table_of(text, "Offered UDP payload over the declared rate (upload direction)"))[2][-1],
+            "0.9966 n=1")  # fmt: skip
+        self.assertEqual(
+            cells(table_of(text, "Largest backlog of the bottleneck queue, kB (upload direction"))[2][-1],
+            "8.9 n=1")  # fmt: skip
+        # Not a plain download: the row does not appear under that heading.
+        self.assertNotIn("## TCP download\n", text)
+
+    def test_a_failed_upload_fails_the_run(self):
+        self.assertEqual(bench.collect_error({"load": {"bytes": 1}, "upload": {"error": "boom"}}),
+                         "upload: boom")  # fmt: skip
+
+    def test_a_stall_counts_in_whichever_direction_carries_data(self):
+        # 45 ms of idle link in 15 s is over the threshold. In a plain
+        # download the uplink carries acknowledgements only; here it
+        # carries the upload.
+        stalled_up = link_side(stall_idle_ns=45_000_000)
+        self.assertEqual(bench.row_flags(self.row(up=stalled_up)), ["stall"])
+        self.assertEqual(bench.row_flags(load_row("a", up=stalled_up)), [])
+
+
+class Measurement(unittest.TestCase):
+    """How the timed tests drive the tools and bracket the steady window,
+    with the tools and the link replaced by recorders."""
+
+    def setUp(self):
+        self.started: list[list[str]] = []
+        self.snapshots: list[float] = []
+        self.saved = (bench.start_tool, bench.finish_tool, bench.snapshot_at, bench.time)
+        self.clock = 1000.0
+
+        def start_tool(ctx, argv):
+            self.started.append(argv)
+            return argv
+
+        def finish_tool(p, name, timeout):
+            return {"tool": p[0], "mode": p[p.index("--mode") + 1] if "--mode" in p else None}
+
+        def snapshot_at(link, deadline):
+            self.snapshots.append(round(deadline - 1000.0, 3))
+            self.clock = max(self.clock, deadline)
+            side = {"rx_packets": 100 * len(self.snapshots), "rx_bytes": 0}
+            return {"uptime_ns": int((deadline - 1000.0) * 1e9), "up": dict(side), "down": dict(side)}
+
+        def sleep(seconds):
+            self.clock += seconds
+
+        bench.start_tool, bench.finish_tool, bench.snapshot_at = start_tool, finish_tool, snapshot_at
+        # Only the runner's view of the clock is replaced, not the module.
+        bench.time = types.SimpleNamespace(monotonic=lambda: self.clock, sleep=sleep)
+
+    def tearDown(self):
+        bench.start_tool, bench.finish_tool, bench.snapshot_at, bench.time = self.saved
+
+    def socks_of(self, argv):
+        return argv[argv.index("--socks") + 1] if "--socks" in argv else None
+
+    def test_bidir_uploads_through_the_same_proxy(self):
+        sc = scenario(duration_s=26, warmup_s=10)
+        result, win = bench.measure_tcp(None, sc, "127.0.0.1:1080", "download", object(), bidir=True)
+        modes = [(a[a.index("--mode") + 1], self.socks_of(a)) for a in self.started]
+        self.assertEqual(modes, [("download", "127.0.0.1:1080"), ("upload", "127.0.0.1:1080")])
+        self.assertEqual(result["load"]["mode"], "download")
+        self.assertEqual(result["upload"]["mode"], "upload")
+        self.assertNotIn("compete", result)
+        # One window for both directions: [warm-up, duration - 1).
+        self.assertEqual(self.snapshots, [10.0, 25.0])
+        self.assertEqual(win["seconds"], 15.0)
+        self.assertEqual((win["down"]["rx_packets"], win["up"]["rx_packets"]), (100, 100))
+
+    def test_compete_runs_a_direct_flow_and_plain_runs_one(self):
+        sc = scenario()
+        result, _ = bench.measure_tcp(None, sc, "127.0.0.1:1080", "download", object(), compete=True)
+        self.assertEqual([self.socks_of(a) for a in self.started], ["127.0.0.1:1080", None])
+        self.assertEqual(sorted(result), ["compete", "load"])
+        self.started.clear()
+        result, _ = bench.measure_tcp(None, sc, "127.0.0.1:1080", "upload", object())
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(sorted(result), ["load"])
+
+    def test_udp_load_brackets_the_download_and_probes_inside(self):
+        sc = scenario(duration_s=26, warmup_s=10)
+        result, win = bench.measure_udp(None, sc, "127.0.0.1:1080", True, object())
+        self.assertEqual([a[0] for a in self.started], ["load", "udp", "udp"])
+        self.assertEqual(self.snapshots, [10.0, 25.0])
+        self.assertEqual(win["seconds"], 15.0)
+        # The probes start after the warm-up and end before the window does.
+        probe = self.started[1]
+        self.assertEqual(probe[probe.index("--duration") + 1], "14")
+        self.assertEqual(len(result["udp"]), 2)
+        self.assertEqual(result["load"]["mode"], "download")
+
+    def test_idle_udp_has_no_window(self):
+        result, win = bench.measure_udp(None, scenario(), None, False, object())
+        self.assertIsNone(win)
+        self.assertEqual(self.snapshots, [])
+        self.assertEqual([a[0] for a in self.started], ["udp", "udp"])
+        self.assertNotIn("load", result)
+
+    def test_a_missing_snapshot_gives_no_window(self):
+        first = {"uptime_ns": 5_000_000_000, "up": {"rx_packets": 1}, "down": {"rx_packets": 1}}
+        later = {"uptime_ns": 9_000_000_000, "up": {"rx_packets": 3}, "down": {"rx_packets": 8}}
+        self.assertIsNone(bench.window_between(first, None))
+        self.assertIsNone(bench.window_between(None, later))
+        self.assertIsNone(bench.window_between(later, first))
+        win = bench.window_between(first, later)
+        self.assertEqual((win["seconds"], win["down"]["rx_packets"]), (4.0, 7))
+
+
 class Matrix(unittest.TestCase):
     def args(self, *argv):
         return bench.build_parser().parse_args(["run", "--adapters", "x", *argv])
@@ -541,6 +890,70 @@ class Setup(unittest.TestCase):
             self.assertFalse(self.adapters[name].get("placeholder"), name)
         for name in ("bud-cubic", "bud-bbr", "bud-brutal"):
             self.assertIn(name, names)
+
+    def test_official_brutal_runs_with_hysterias_own_windows_by_default(self):
+        adapter = self.adapters["hy2-official-brutal"]
+        # Hysteria's defaults: 8 MB per stream, 5/2 of that per connection.
+        self.assertEqual(adapter["vars"]["hy_stream_window"], str(8 << 20))
+        self.assertEqual(adapter["vars"]["hy_conn_window"], str((8 << 20) * 5 // 2))
+        base = {"server_ip": "10.77.0.2", "server_port": "4433", "socks_port": "1080",
+                "cert": "c", "key": "k", "password": "p", "rate_up_mbit": "100",
+                "rate_down_mbit": "100"}  # fmt: skip
+        keys = ("initStreamReceiveWindow", "maxStreamReceiveWindow", "initConnReceiveWindow",
+                "maxConnReceiveWindow")  # fmt: skip
+
+        def windows(text: str) -> list[str]:
+            section = text[text.index("\nquic:\n"):]
+            return [re.search(rf"^  {key}: (\d+)$", section, re.M).group(1) for key in keys]
+
+        files = bench.expand(adapter["files"], {**base, **adapter["vars"]})
+        for name in ("server.yaml", "client.yaml"):
+            self.assertEqual(windows(files[name]), ["8388608", "8388608", "20971520", "20971520"])
+        # Both ends follow an override: Bud's windows for a like-for-like run.
+        over = {**base, **adapter["vars"], "hy_stream_window": "16777216",
+                "hy_conn_window": "134217728"}  # fmt: skip
+        files = bench.expand(adapter["files"], over)
+        for name in ("server.yaml", "client.yaml"):
+            self.assertEqual(windows(files[name]),
+                             ["16777216", "16777216", "134217728", "134217728"])  # fmt: skip
+
+    def test_scripts_name_only_tests_and_variables_that_exist(self):
+        # A misspelt --var is not an error at run time: the adapter would
+        # silently run with its default.
+        known = {"rate_down_mbit", "rate_up_mbit"}
+        for adapter in self.adapters.values():
+            known |= set(adapter.get("vars", {}))
+        for script in (self.matrix, (HERE / "validate.sh").read_text()):
+            for names in re.findall(r"--tests\s+([\w,]+)", script):
+                for name in names.split(","):
+                    self.assertIn(name, bench.TESTS)
+            used = set(re.findall(r"--var\s+(\w+)=", script))
+            self.assertLessEqual(used, known)
+        self.assertIn("hy_stream_window", re.findall(r"--var\s+(\w+)=", self.matrix))
+        self.assertIn("tcp_bidir", re.findall(r"--tests\s+([\w,]+)", self.matrix))
+
+    def test_every_group_of_brutal_rows_exists(self):
+        default = re.search(r'BRUTAL_ROWS="\$\{BRUTAL_ROWS:-([^}]+)\}"', self.matrix).group(1)
+        part = self.matrix[self.matrix.index("        brutal)\n"):self.matrix.index("        burst)\n")]
+        branches = re.findall(r"^ {20}(\w+)\)$", part, re.M)
+        self.assertEqual(default.split(), branches)
+        self.assertEqual(branches, ["exact", "bidir", "link", "outside"])
+
+    def test_like_for_like_runs_give_hysteria_buds_windows(self):
+        stream = int(re.search(r"--var hy_stream_window=(\d+)", self.matrix).group(1))
+        conn = int(re.search(r"--var hy_conn_window=(\d+)", self.matrix).group(1))
+        self.assertEqual((stream, conn), (16 << 20, 128 << 20))
+        # The same two numbers are the defaults of the crate under test.
+        config = HERE.parent.parent / "src" / "config.rs"
+        found = {}
+        if config.is_file():
+            for name in ("stream_receive_window", "receive_window"):
+                m = re.search(rf"^\s+{name}: (\d+) << 20,$", config.read_text(), re.M)
+                if m:
+                    found[name] = int(m.group(1)) << 20
+        if len(found) != 2:
+            self.skipTest("default receive windows not found in rose-bud/src/config.rs")
+        self.assertEqual((stream, conn), (found["stream_receive_window"], found["receive_window"]))
 
     def test_check_reports_what_is_missing(self):
         ctx = argparse.Namespace(bin=Path("/nonexistent/bin"), adapters=self.adapters)

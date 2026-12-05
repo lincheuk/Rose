@@ -45,10 +45,13 @@ SERVER_IP = "10.77.0.2"
 SINK_TCP_PORT = 9000
 SINK_UDP_PORT = 9001
 CLK_TCK = os.sysconf("SC_CLK_TCK")
-TESTS = ("tcp_down", "tcp_up", "tcp_compete", "cold", "udp", "udp_load", "overhead")
+TESTS = ("tcp_down", "tcp_up", "tcp_compete", "tcp_bidir", "cold", "udp", "udp_load", "overhead")
 # Tests that push bulk data: on an unlimited link they make the emulator
 # threads CPU-bound.
-BULK_TESTS = ("tcp_down", "tcp_up", "tcp_compete", "udp_load", "overhead")
+BULK_TESTS = ("tcp_down", "tcp_up", "tcp_compete", "tcp_bidir", "udp_load", "overhead")
+# IPv4 and UDP headers of one tunnel datagram: what the link counts on top
+# of the UDP payload, the quantity a rate-based sender is told to hold.
+UDP_HEADER_BYTES = 28
 
 # Thresholds behind the flags in result rows and summary cells. They are
 # deliberately few and fixed, and are printed in every summary.
@@ -376,6 +379,13 @@ def adapter_version(ctx: Context, name: str, cache: dict[str, str | None]) -> st
 # scenario
 
 
+def link_rate_variable(sc: dict, direction: str) -> float:
+    """Value of the template variable `rate_<direction>_mbit` before any
+    `--var` override: the bottleneck, or --brutal-default-mbit when the link
+    is unlimited."""
+    return sc[f"rate_{direction}_mbit"] or sc["brutal_default_mbit"]
+
+
 def direction_spec(sc: dict, direction: str) -> str:
     parts = []
     rate = sc[f"rate_{direction}_mbit"]
@@ -580,52 +590,77 @@ def udp_args(sc: dict, socks: str | None, size: int, duration: float) -> list[st
     ]  # fmt: skip
 
 
+def snapshot_at(link: "Link", deadline: float) -> dict | None:
+    """Sleeps until `deadline` (monotonic clock), then reads the link counters."""
+    time.sleep(max(0.0, deadline - time.monotonic()))
+    try:
+        return link.snapshot()
+    except BenchError:
+        return None
+
+
+def window_between(first: dict | None, second: dict | None) -> dict | None:
+    """Link counter differences between two snapshots, with the exact time
+    between them; None when a snapshot is missing or they are not in order."""
+    if not first or not second or second["uptime_ns"] <= first["uptime_ns"]:
+        return None
+    window = link_delta(first, second)
+    window["seconds"] = round((second["uptime_ns"] - first["uptime_ns"]) / 1e9, 4)
+    return window
+
+
 def measure_tcp(ctx: Context, sc: dict, socks: str | None, mode: str, link: "Link",
-                compete: bool = False) -> tuple[dict, dict | None]:  # fmt: skip
+                compete: bool = False, bidir: bool = False) -> tuple[dict, dict | None]:  # fmt: skip
     """Runs a timed transfer and brackets its steady window at the link.
 
     Returns the tool output and the link counter differences over the steady
     window `[warmup, duration - 1)`: what the bottleneck actually delivered
     while the tool counted goodput. With `compete` a second, direct
     kernel-TCP transfer in the same direction runs alongside over the same
-    bottleneck.
+    bottleneck. With `bidir` an upload through the same proxy runs alongside
+    the transfer, so both directions of the tunnel carry data.
     """
     t0 = time.monotonic()
     tool = start_tool(ctx, load_args(mode, sc, socks))
     rival = start_tool(ctx, load_args(mode, sc, None)) if compete else None
-    snaps = []
-    for at in (sc["warmup_s"], sc["duration_s"] - 1):
-        time.sleep(max(0.0, t0 + at - time.monotonic()))
-        try:
-            snaps.append(link.snapshot())
-        except BenchError:
-            snaps.append(None)
+    upload = start_tool(ctx, load_args("upload", sc, socks)) if bidir else None
+    snaps = [snapshot_at(link, t0 + at) for at in (sc["warmup_s"], sc["duration_s"] - 1)]
     result = {"load": finish_tool(tool, "load", 90)}
     if rival is not None:
         result["compete"] = finish_tool(rival, "load", 90)
-    window = None
-    if snaps[0] and snaps[1]:
-        window = link_delta(snaps[0], snaps[1])
-        window["seconds"] = round((snaps[1]["uptime_ns"] - snaps[0]["uptime_ns"]) / 1e9, 4)
-    return result, window
+    if upload is not None:
+        result["upload"] = finish_tool(upload, "load", 90)
+    return result, window_between(snaps[0], snaps[1])
 
 
-def measure_udp(ctx: Context, sc: dict, socks: str | None, with_load: bool) -> dict:
+def measure_udp(ctx: Context, sc: dict, socks: str | None, with_load: bool,
+                link: "Link | None" = None) -> tuple[dict, dict | None]:  # fmt: skip
+    """Runs the datagram probes, optionally during a download through the
+    same path. With a download the link counters are bracketed over the
+    download's steady window `[warmup, duration - 1)`, as `measure_tcp`
+    does; the probes run inside it."""
     result: dict = {}
     load = None
+    snaps: list[dict | None] = [None, None]
     probe_duration = float(sc["duration_s"])
+    t0 = time.monotonic()
     if with_load:
         load = start_tool(ctx, load_args("download", sc, socks))
-        time.sleep(sc["warmup_s"])
         probe_duration = max(1.0, sc["duration_s"] - sc["warmup_s"] - 2)
+        if link is not None:
+            snaps[0] = snapshot_at(link, t0 + sc["warmup_s"])
+        else:
+            time.sleep(max(0.0, t0 + sc["warmup_s"] - time.monotonic()))
     probes = [
         (size, start_tool(ctx, udp_args(sc, socks, size, probe_duration)))
         for size in sc["udp_sizes"]
     ]
+    if load is not None and link is not None:
+        snaps[1] = snapshot_at(link, t0 + sc["duration_s"] - 1)
     result["udp"] = [finish_tool(p, "udp", probe_duration + 30) for _, p in probes]
     if load is not None:
         result["load"] = finish_tool(load, "load", sc["duration_s"] + 60)
-    return result
+    return result, window_between(snaps[0], snaps[1])
 
 
 # --------------------------------------------------------------------------
@@ -634,7 +669,7 @@ def measure_udp(ctx: Context, sc: dict, socks: str | None, with_load: bool) -> d
 
 def collect_error(result: dict) -> str | None:
     errors = []
-    for key in ("load", "compete", "cold", "overhead"):
+    for key in ("load", "compete", "upload", "cold", "overhead"):
         if isinstance(result.get(key), dict) and result[key].get("error"):
             errors.append(f"{key}: {result[key]['error']}")
     for item in result.get("udp", []):
@@ -664,8 +699,7 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
     for side in ("client", "server"):
         ns_sh("cc", side, tcp_cc)
 
-    brutal = sc["rate_down_mbit"] or sc["brutal_default_mbit"]
-    brutal_up = sc["rate_up_mbit"] or sc["brutal_default_mbit"]
+    brutal, brutal_up = link_rate_variable(sc, "down"), link_rate_variable(sc, "up")
     variables = {
         "bin": str(ctx.bin),
         "work": str(workdir),
@@ -740,8 +774,12 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
             # The proxied download and a direct kernel-TCP download start
             # together and share the bottleneck.
             result, window = measure_tcp(ctx, sc, socks, "download", link, compete=True)
+        elif test == "tcp_bidir":
+            # A download and an upload through the same proxy start together:
+            # both directions of the tunnel carry data.
+            result, window = measure_tcp(ctx, sc, socks, "download", link, bidir=True)
         elif test in ("udp", "udp_load"):
-            result = measure_udp(ctx, sc, socks, test == "udp_load")
+            result, window = measure_udp(ctx, sc, socks, test == "udp_load", link)
         elif test == "overhead":
             # A fixed-size download that runs to completion, so wire bytes
             # and payload bytes cover exactly the same data.
@@ -910,6 +948,71 @@ def queue_drop_ratio(row: dict) -> float | None:
     return wire.get("drop_queue_packets", 0) / wire["rx_packets"]
 
 
+def steady_queue_drop_ratio(row: dict, direction: str | None = None) -> float | None:
+    """The same share over the steady window only: start-up, when most
+    senders overshoot once, is not in it."""
+    wire = dig(row, "link_window", direction or data_direction(row) or "")
+    if not wire or not wire.get("rx_packets"):
+        return None
+    return wire.get("drop_queue_packets", 0) / wire["rx_packets"]
+
+
+def declared_mbit(row: dict, direction: str | None = None) -> float | None:
+    """The rate the adapter's templates were given for a direction, in
+    Mbit/s: a `--var rate_<direction>_mbit` override, else the bottleneck,
+    else --brutal-default-mbit. For a Brutal adapter that is the rate it
+    declared. None when the override is 0 or empty (no rate declared)."""
+    direction = direction or data_direction(row)
+    sc = row.get("scenario") or {}
+    if not direction:
+        return None
+    override = (sc.get("adapter_vars") or {}).get(f"rate_{direction}_mbit")
+    if override is None:
+        return sc.get(f"rate_{direction}_mbit") or sc.get("brutal_default_mbit") or None
+    try:
+        return float(override) or None
+    except ValueError:
+        return None
+
+
+def offered_payload_mbps(row: dict, direction: str | None = None) -> float | None:
+    """UDP payload the sender put on the link in a direction during the
+    steady window, in Mbit/s: the UDP packets as the emulator received them,
+    before loss and queue, less IPv4 and UDP headers. This is the quantity a
+    Brutal sender is told to hold, whatever became of the packets afterwards.
+    None without a steady window and for a tunnel that is not carried by UDP
+    (kernel-TCP adapters)."""
+    window = row.get("link_window") or {}
+    wire = window.get(direction or data_direction(row) or "")
+    if not wire or not window.get("seconds") or not wire.get("rx_udp_packets"):
+        return None
+    # TCP belongs in the direction only as the competing flow of
+    # tcp_compete. Anywhere else, mostly TCP means the transfer itself is
+    # kernel TCP and the UDP packets are something else (the datagram probes
+    # of udp_load next to a direct download).
+    if wire.get("rx_tcp_bytes", 0) > wire.get("rx_udp_bytes", 0) and not dig(row, "result", "compete"):
+        return None
+    payload = wire.get("rx_udp_bytes", 0) - UDP_HEADER_BYTES * wire["rx_udp_packets"]
+    return payload * 8 / window["seconds"] / 1e6
+
+
+def offered_over_declared(row: dict, direction: str | None = None) -> float | None:
+    """Offered payload rate as a multiple of the declared rate: 1 for an
+    exact Brutal sender without loss, 1 / (1 - loss) when it makes up for
+    random loss."""
+    offered, declared = offered_payload_mbps(row, direction), declared_mbit(row, direction)
+    if offered is None or not declared:
+        return None
+    return offered / declared
+
+
+def backlog_peak_kb(row: dict, direction: str | None = None) -> float | None:
+    """Largest backlog of the bottleneck queue in a direction over the life
+    of the run's emulator, in kB."""
+    peak = dig(row, "link_final", direction or data_direction(row) or "", "backlog_peak_bytes")
+    return None if peak is None else peak / 1000
+
+
 def ramp_bin(series: list[float], warmup_s: int, end_s: int) -> int | None:
     """Same rule as `ramp_s` in benchtool: the first second at or above 90 %
     of the median of the second half of the steady window."""
@@ -970,15 +1073,17 @@ def stall_state(row: dict) -> tuple[float, int] | None:
     direction), or None for rows recorded before the emulator counted stalls.
 
     Idle link time only costs something where a transfer is trying to fill
-    the link, so it is taken from the data direction of a bulk transfer and
-    is zero for tests without one (their link is idle by design; a stall
-    shows there as late packets, which the long-stall count covers).
+    the link, so it is taken from the data direction of a bulk transfer (the
+    worse of the two when both carry one) and is zero for tests without one
+    (their link is idle by design; a stall shows there as late packets,
+    which the long-stall count covers).
     """
     link = row.get("link") or {}
     if "stall_idle_ns" not in (link.get("down") or {}):
         return None
     direction = data_direction(row)
-    idle = link[direction].get("stall_idle_ns", 0) if direction else 0
+    directions = ["down", "up"] if dig(row, "result", "upload") else [direction] if direction else []
+    idle = max((link[d].get("stall_idle_ns", 0) for d in directions), default=0)
     long_stalls = sum(link[d].get("stall_long_count", 0) for d in ("up", "down"))
     return idle / max(1e-9, row.get("elapsed_s") or 0.0) / 1e9, long_stalls
 
@@ -1058,6 +1163,7 @@ def derive(row: dict, test: str, sc: dict) -> None:
     derived: dict = {}
     load = row["result"].get("load")
     rival = row["result"].get("compete")
+    upload = row["result"].get("upload")
     has_proxy = row["cpu"].get("server_s") is not None
     state = stall_state(row)
     if state is not None:
@@ -1074,6 +1180,10 @@ def derive(row: dict, test: str, sc: dict) -> None:
         own_total = load.get("bytes_total") or load["bytes"]
         # With a competing flow the link counters cover both transfers.
         total = own_total + ((rival.get("bytes_total") or rival.get("bytes") or 0) if rival else 0)
+        # An upload next to the download (tcp_bidir) travels the other way:
+        # its data is not in the counters of this direction (its
+        # acknowledgements are), but the proxy and the machine worked for it.
+        upload_total = (upload.get("bytes_total") or upload.get("bytes") or 0) if upload else 0
         derived["data_direction"] = direction
         derived["payload_bytes"] = total
         derived["wire_bytes_delivered"] = wire["fwd_bytes"]
@@ -1098,11 +1208,12 @@ def derive(row: dict, test: str, sc: dict) -> None:
             # it runs in the emulator's write path) is not in here; the
             # machine figure below is.
             proxy_cpu = (row["cpu"].get("server_s") or 0) + (row["cpu"].get("client_s") or 0)
-            derived["proxy_cpu_s_per_gb"] = round(proxy_cpu / (own_total / 1e9), 3)
+            derived["proxy_cpu_s_per_gb"] = round(proxy_cpu / ((own_total + upload_total) / 1e9), 3)
         # Everything the machine spent while the run lasted: proxy, kernel,
         # emulator, sink and tools (and whatever else was running).
         if row["cpu"].get("host_busy_s") is not None:
-            derived["machine_cpu_s_per_gb"] = round(row["cpu"]["host_busy_s"] / (total / 1e9), 3)
+            derived["machine_cpu_s_per_gb"] = round(
+                row["cpu"]["host_busy_s"] / ((total + upload_total) / 1e9), 3)  # fmt: skip
         util = link_utilisation(row)
         if util is not None:
             derived["link_utilisation"] = round(util, 4)
@@ -1121,6 +1232,19 @@ def derive(row: dict, test: str, sc: dict) -> None:
             derived["compete_rival_mbps"] = other
             if own is not None and other is not None and own + other > 0:
                 derived["compete_share"] = round(own / (own + other), 4)
+        # What the sender offered during the steady window against the rate
+        # it was told to hold, and what the queue dropped of it. Goodput
+        # cannot show either: it is counted behind the bottleneck and in
+        # payload of the proxied connection, not of the tunnel.
+        for prefix, way in (("", direction), ("upload_", "up")) if upload else (("", direction),):
+            figures = (
+                ("offered_payload_mbps", offered_payload_mbps(row, way), 4),
+                ("offered_over_declared", offered_over_declared(row, way), 5),
+                ("steady_queue_drop_ratio", steady_queue_drop_ratio(row, way), 5),
+            )
+            for key, value, digits in figures:
+                if value is not None:
+                    derived[prefix + key] = round(value, digits)
     exact = row["result"].get("overhead")
     if exact and not exact.get("error"):
         n = exact["bytes"]
@@ -1369,6 +1493,16 @@ FLAG_SHOUT = {
 }
 
 
+def offered_text(row: dict, direction: str | None = None) -> str:
+    """', offered X Mbit/s (Y of declared)' for the digest, or nothing."""
+    offered = offered_payload_mbps(row, direction)
+    if offered is None:
+        return ""
+    ratio = offered_over_declared(row, direction)
+    text = f", offered {offered:.3f} Mbit/s of UDP payload"
+    return text if ratio is None else f"{text} ({ratio:.4f} of declared)"
+
+
 def one_line(row: dict) -> str:
     """Short human-readable digest of a result row."""
     parts = []
@@ -1386,11 +1520,18 @@ def one_line(row: dict) -> str:
                 f"competing direct flow {d.get('compete_rival_mbps')} Mbit/s, proxied share "
                 f"{'-' if share is None else format(share * 100, '.1f')} %"
             )
+        if res.get("upload"):
+            parts.append(
+                f"upload alongside {res['upload'].get('goodput_steady_mbps')} Mbit/s steady"
+                + offered_text(row, "up")
+            )
         ratio = queue_drop_ratio(row)
         parts.append(
             f"sent/payload {d.get('sent_bytes_per_payload_byte')}, queue drops "
             f"{'-' if ratio is None else format(ratio * 100, '.1f')} %"
         )
+        if offered_payload_mbps(row) is not None:
+            parts.append(offered_text(row).lstrip(", "))
         if "proxy_cpu_s_per_gb" in d:
             parts.append(f"proxy cpu {d['proxy_cpu_s_per_gb']} s/GB")
     for u in res.get("udp", []):
@@ -1445,7 +1586,7 @@ def cell(values: list[float], digits: int = 1) -> str:
 
 def run_label(sc: dict, test: str) -> str:
     """How long and how much one run of the test measured."""
-    if test in ("tcp_down", "tcp_up", "tcp_compete", "udp_load"):
+    if test in ("tcp_down", "tcp_up", "tcp_compete", "tcp_bidir", "udp_load"):
         text = f"{sc['duration_s']} s, steady {sc['warmup_s']}-{sc['duration_s'] - 1}"
         if test == "udp_load":
             text += f", {sc.get('udp_pps')} pps"
@@ -1625,6 +1766,19 @@ def precision_note(groups: dict) -> str:
     )
 
 
+OFFERED_NOTE = (
+    "The declared rate is the row's bottleneck rate unless the extra column says "
+    "`rate_down_mbit=` / `rate_up_mbit=` (unlimited link: --brutal-default-mbit). The Brutal "
+    "adapters are told to hold exactly that rate in UDP payload, so they are exact at 1.0000 "
+    "without loss and at 1 / (1 - loss) when they make up for random loss (1.0101 at 1 %, "
+    "1.0526 at 5 %); a Brutal sender held below that by flow control or by the application "
+    "reads lower. For the other adapters nothing was declared and the figure only relates "
+    "what they offered to the same rate. `-` where no rate was declared (`rate_..._mbit=0`). "
+    "A steady window of T seconds resolves about one packet in T x rate: 0.06 % at 2 Mbit/s "
+    "and 10 s."
+)
+
+
 def summarize_rows(rows: list[dict], pool: bool = False) -> str:
     """Renders result rows as Markdown. Raises BenchError when rows that do
     not belong together would be merged into one cell."""
@@ -1719,6 +1873,25 @@ def summarize_rows(rows: list[dict], pool: bool = False) -> str:
         t += table("Bytes the sender put on the link per payload byte (headers, "
                    "retransmissions and lost packets; approximate)", g, adapters,
                    lambda r: dig(r, "derived", "sent_bytes_per_payload_byte"), 3)  # fmt: skip
+        t += rate_tables(g)
+        return t
+
+    def rate_tables(g: dict, direction: str | None = None, what: str = "data direction") -> list[str]:
+        """What the sender offered at the link's entrance during the steady
+        window, for the data direction of the row or for a named one."""
+        t = []
+        t += table(f"Offered UDP payload during the steady window, Mbit/s ({what}; UDP packets "
+                   "as they reach the link, before loss and queue, less 28 bytes of IPv4 and UDP "
+                   "header each; `-` for a tunnel that is not carried by UDP)", g, adapters,
+                   lambda r: offered_payload_mbps(r, direction), 3)  # fmt: skip
+        t += table(f"Offered UDP payload over the declared rate ({what})", g, adapters,
+                   lambda r: offered_over_declared(r, direction), 4, note=OFFERED_NOTE)  # fmt: skip
+        t += table("Packets tail-dropped at the bottleneck during the steady window, % of the "
+                   f"packets the sender put on the link in it ({what}; start-up is not in this "
+                   "figure)", g, adapters, pct(lambda r: steady_queue_drop_ratio(r, direction)), 2)  # fmt: skip
+        t += table(f"Largest backlog of the bottleneck queue, kB ({what}; over the life of the "
+                   "run's emulator, start-up included)", g, adapters,
+                   lambda r: backlog_peak_kb(r, direction))  # fmt: skip
         return t
 
     for test, title in (("tcp_down", "TCP download"), ("tcp_up", "TCP upload")):
@@ -1794,6 +1967,25 @@ def summarize_rows(rows: list[dict], pool: bool = False) -> str:
         out += table("Proxied flow's share of the two, %", g, adapters,
                      pct(lambda r: dig(r, "derived", "compete_share")))  # fmt: skip
         out += flow_tables(g)
+    g = grouped("tcp_bidir")
+    if g:
+        out.append("## TCP download and upload together through the adapter")
+        out.append("")
+        out.append(
+            "A download and an upload start together through the same proxy client, so both "
+            "directions of the tunnel carry data and each sender's acknowledgements share a "
+            "path with the other's data. The first group of tables is the download (data "
+            "direction: down; the per-payload-byte figure there includes the acknowledgements "
+            "of the upload), the second the upload."
+        )
+        out.append("")
+        out += table("Download: steady goodput, Mbit/s", g, adapters,
+                     lambda r: dig(r, "result", "load", "goodput_steady_mbps"),
+                     note=precision_note(g))  # fmt: skip
+        out += flow_tables(g)
+        out += table("Upload: steady goodput, Mbit/s (measured at the sink)", g, adapters,
+                     lambda r: dig(r, "result", "upload", "goodput_steady_mbps"), 3)  # fmt: skip
+        out += rate_tables(g, "up", "upload direction")
     g = grouped("cold")
     if g:
         out.append("## Cold start")

@@ -11,7 +11,7 @@ Read the limits at the end before quoting any number.
 
 | Name | Server | Client | Transport |
 |---|---|---|---|
-| bud-bbr / bud-brutal / bud-cubic | `rose` (bud inbound) | `bud-client` | QUIC, own BBR / Brutal approximation / quinn Cubic |
+| bud-bbr / bud-brutal / bud-cubic | `rose` (bud inbound) | `bud-client` | QUIC, own BBR / Brutal / quinn Cubic |
 | hy2-official-bbr / -brutal | Hysteria 2.14.0 | Hysteria 2.14.0 | QUIC, Hysteria's BBR / Brutal |
 | rose-hy2 | `rose` (hysteria2 inbound) | Hysteria 2.14.0 | QUIC, quinn Cubic |
 | rose-snell-cubic / -bbr | `rose` (snell v5 inbound) | opensnell | kernel TCP Cubic / BBR |
@@ -61,8 +61,16 @@ link before the window began), not more than the link carries.
 
 Packets the sender put on the link that the bottleneck queue then dropped:
 bud-bbr 0.0 to 1.6 %, hy2-official-bbr 0.0 to 1.0 %, hy2-official-brutal 0.0 to 4.0 %,
-bud-brutal 2.5 to 7.6 %. Bud's Brutal is a congestion window, not a pacing rate, and
-it offers more than the link carries; Hysteria's Brutal is tighter.
+bud-brutal 2.5 to 7.6 %. The gap between the two Brutal setups is one of flow control,
+not of Brutal. With its default receive windows (8 MB per stream, 20 MB per
+connection) official Hysteria is limited by flow control at a round trip of 150 ms:
+it offered 0.95 to 0.99 of the declared rate in every such row, also under loss,
+where its own formula says 1.01 to 1.05. Given Bud's windows (16 MB and 128 MB) it
+offered 1.12 of the declared rate at 1 % loss and had 10.9 % of that dropped at the
+queue, where Bud's Brutal of that time, a congestion window without a pacer, offered
+1.09 to 1.13 and had 9.2 to 12.3 % dropped (single runs). At a round trip of 30 ms,
+where the windows do not bind, the two agreed: 1.03 to 1.06 offered against 1.03 to
+1.07, tail drops of 1.9 to 5.3 % against 3.4 to 4.8 %.
 
 ## CPU
 
