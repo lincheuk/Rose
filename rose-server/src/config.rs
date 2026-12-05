@@ -1567,6 +1567,8 @@ fn opt_u64(
 }
 
 /// Reads a rate given in Mbit/s (fractions allowed) and returns it in bytes per second.
+/// Rates below the lowest one Bud's Brutal paces at are refused: a limit that is not
+/// held would be worse than none.
 fn opt_mbps(
     obj: &BTreeMap<String, JsonValue>,
     key: &str,
@@ -1586,9 +1588,11 @@ fn opt_mbps(
         ));
     }
     let rate = (mbps * 125_000.0) as u64;
-    if rate == 0 {
-        // Less than one byte per second; as a rate limit that would stop everything.
-        return Err(format!("{path}.{key}: {mbps} Mbit/s is less than one byte per second"));
+    if rate < rose_bud::MIN_BRUTAL_RATE {
+        return Err(format!(
+            "{path}.{key}: the lowest rate is 0.525 Mbit/s ({} bytes per second)",
+            rose_bud::MIN_BRUTAL_RATE
+        ));
     }
     Ok(Some(rate))
 }
@@ -2007,7 +2011,7 @@ mod tests {
                         {{ "name": "alice", "key": "{user_key}", "send_mbps": 50 }},
                         {{ "name": "bob", "secret": "a long random text for bob" }}
                     ],
-                    "congestion": "{congestion}", "max_send_mbps": 100, "recv_mbps": 0.5,
+                    "congestion": "{congestion}", "max_send_mbps": 100, "recv_mbps": 0.75,
                     "idle_timeout_secs": 300, "handshake_timeout_secs": 5,
                     "udp": false, "zero_rtt": false, "quic": "block",
                     "tls": null, "transport": null"#
@@ -2117,11 +2121,54 @@ mod tests {
         assert_eq!(cfg.dial_timeout, None);
 
         let cfg = bud_options(
-            r#", "congestion": "Brutal", "max_send_mbps": 0.5, "idle_timeout_secs": 30"#,
+            r#", "congestion": "Brutal", "max_send_mbps": 0.75, "idle_timeout_secs": 30"#,
         );
         assert_eq!(cfg.congestion, rose_bud::CongestionControl::Brutal);
-        assert_eq!(cfg.max_send_rate, Some(62_500));
+        assert_eq!(cfg.max_send_rate, Some(93_750));
         assert_eq!(cfg.transport.max_idle_timeout, Duration::from_secs(30));
+    }
+
+    /// Bud's Brutal does not pace below 65536 bytes per second. A lower limit would not
+    /// be held, so it is refused when the configuration is loaded.
+    #[test]
+    fn bud_rates_below_the_lowest_brutal_rate_are_rejected() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let inbound = |option: &str, send_mbps: &str| {
+            bud_inbound(
+                &private_key,
+                &format!(
+                    r#""users": [{{ "name": "alice", "key": "{user_key}"{send_mbps} }}],
+                    "congestion": "brutal"{option}"#
+                ),
+            )
+        };
+        for low in ["0.5", "0.524", "0.1", "0.000001"] {
+            for (option, send_mbps, key) in [
+                (format!(r#", "max_send_mbps": {low}"#), String::new(), ".max_send_mbps:"),
+                (format!(r#", "recv_mbps": {low}"#), String::new(), ".recv_mbps:"),
+                (String::new(), format!(r#", "send_mbps": {low}"#), ".users[0].send_mbps:"),
+            ] {
+                let message =
+                    load_str(&inbound(&option, &send_mbps)).err().expect("config must be rejected");
+                assert!(message.contains(key), "{low}: {message}");
+                assert!(
+                    message.contains("the lowest rate is 0.525 Mbit/s (65536 bytes per second)"),
+                    "{low}: {message}"
+                );
+            }
+        }
+        // The lowest rate itself and everything above it load.
+        for rate in ["0.525", "0.524288", "1", "2.5"] {
+            let raw = inbound(
+                &format!(r#", "max_send_mbps": {rate}, "recv_mbps": {rate}"#),
+                &format!(r#", "send_mbps": {rate}"#),
+            );
+            assert!(load_str(&raw).is_ok(), "{rate}");
+        }
+        let cfg = bud_options(r#", "max_send_mbps": 0.524288, "recv_mbps": 0.525"#);
+        assert_eq!(cfg.max_send_rate, Some(rose_bud::MIN_BRUTAL_RATE));
+        assert_eq!(cfg.recv_rate, 65_625);
     }
 
     /// Typing mistakes must not silently turn an option off.
