@@ -120,8 +120,9 @@ pub struct BudListenerConfig {
     pub congestion_selector: Option<CongestionSelector>,
     /// A listener on several ports remembers for this many client addresses which port
     /// they were last heard on (only for clients that are not on the first port). When
-    /// the table is full an entry is evicted; its client is answered from the first
-    /// port until its next datagram arrives.
+    /// the table is full entries are evicted, those of addresses without a connection
+    /// before those of connected clients; a client without an entry is answered from
+    /// the first port until its next datagram arrives.
     pub reply_ports_capacity: usize,
 }
 
@@ -202,6 +203,9 @@ pub struct BudStats {
     pub reply_ports: u64,
     /// Entries of that table evicted because it was full.
     pub reply_ports_evicted: u64,
+    /// Datagrams from addresses without a connection that got no entry in that
+    /// table, because it was full and nothing in it could go for them.
+    pub reply_ports_refused: u64,
 }
 
 #[derive(Default)]
@@ -436,6 +440,19 @@ impl ServerShared {
 }
 
 impl Admission for ServerShared {
+    /// A first flight that was let through is on record under its connection id,
+    /// with the address it came from, until its handshake is over. The same
+    /// datagram sent again from another address is let through as well (quinn sees
+    /// a duplicate), but is nobody's first flight.
+    fn begins(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
+        shape == Shape::Long
+            && LongHeader::parse(datagram).is_some_and(|header| {
+                header.ty == LongType::Initial
+                    && <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
+                        .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote))
+            })
+    }
+
     fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
         match shape {
             Shape::Short => self.admit_short(datagram),
@@ -502,7 +519,7 @@ pub struct BudIncoming {
     pub remote_address: SocketAddr,
     /// On a listener with several ports: given when the client is heard on another
     /// port than before.
-    pub(crate) path_kick: Option<Arc<PathKick>>,
+    pub(crate) path_kick: Option<PathWatch>,
     state: watch::Receiver<HandshakeState>,
 }
 
@@ -733,6 +750,7 @@ impl BudListener {
                 .replies()
                 .map_or(0, |replies| replies.len() as u64),
             reply_ports_evicted: self.socket.replies().map_or(0, ReplyPorts::evicted),
+            reply_ports_refused: self.socket.replies().map_or(0, ReplyPorts::refused),
         }
     }
 
@@ -786,22 +804,31 @@ impl PerConnection {
         user: &BudUser,
         client_hello: &[u8],
         remote: SocketAddr,
-    ) -> Option<(Arc<quinn::ServerConfig>, Option<Arc<PathKick>>)> {
+    ) -> Option<(Arc<quinn::ServerConfig>, Option<PathWatch>)> {
         let chosen = self
             .selector
             .as_ref()
             .and_then(|selector| selector(user, client_hello));
-        let replies = self.socket.as_ref().and_then(|socket| socket.replies());
-        if chosen.is_none() && replies.is_none() {
+        let socket = self
+            .socket
+            .as_ref()
+            .filter(|socket| socket.replies().is_some());
+        if chosen.is_none() && socket.is_none() {
             return None;
         }
         let mut transport = self.transport.clone();
         let mut factory = chosen.or_else(|| transport.congestion.clone());
-        let kick = replies.map(|replies| {
+        let kick = socket.map(|socket| {
             let kick = Arc::new(PathKick::default());
             factory = Some(AckWitness::kicked(factory.take(), kick.clone()));
-            replies.watch(remote, &kick);
-            kick
+            if let Some(replies) = socket.replies() {
+                replies.watch(remote, &kick);
+            }
+            PathWatch {
+                kick,
+                socket: socket.clone(),
+                remote,
+            }
         });
         transport.congestion = factory;
         // The listener's transport was validated when it was bound; only the controller
@@ -810,6 +837,32 @@ impl PerConnection {
         let mut config = self.base.clone();
         config.transport_config(Arc::new(transport));
         Some((Arc::new(config), kick))
+    }
+}
+
+/// What ties a connection of a listener on several ports to the reply table: the
+/// table gives `kick` when the client at the connection's address is heard on
+/// another port than before, and keeps the entry of that address while others have
+/// to go.
+pub(crate) struct PathWatch {
+    pub(crate) kick: Arc<PathKick>,
+    socket: Arc<BudSocket>,
+    /// The client's address as the table knows it.
+    remote: SocketAddr,
+}
+
+impl PathWatch {
+    /// The connection's client is at `remote` now. A client whose address changed
+    /// (a new address mapping on its path; QUIC calls it a migration) is known to
+    /// the table at the address of its first flight until this is called.
+    pub(crate) fn follow(&mut self, remote: SocketAddr) {
+        if remote == self.remote {
+            return;
+        }
+        if let Some(replies) = self.socket.replies() {
+            replies.moved_to(self.remote, remote, &self.kick);
+        }
+        self.remote = remote;
     }
 }
 

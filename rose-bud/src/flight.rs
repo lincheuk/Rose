@@ -192,6 +192,22 @@ impl ReplayCache {
             .is_some_and(|entry| entry.state != FlightState::Finished)
     }
 
+    /// Whether a first flight under `dcid` was verified from `remote` and its
+    /// handshake is still in progress.
+    pub(crate) fn begun_by(&self, dcid: &[u8; INITIAL_DCID_LEN], remote: SocketAddr) -> bool {
+        let inner = self.lock();
+        inner
+            .by_dcid
+            .get(dcid)
+            .and_then(|ephemeral| inner.by_ephemeral.get(ephemeral))
+            .is_some_and(|entry| {
+                // Address and port only, as the reply table compares them.
+                entry.state != FlightState::Finished
+                    && entry.flight.remote.ip() == remote.ip()
+                    && entry.flight.remote.port() == remote.port()
+            })
+    }
+
     /// Called by the accept loop: moves the entry for `dcid` from pending to active and
     /// returns it. Each verified flight can be accepted exactly once.
     pub(crate) fn begin_accept(&self, dcid: &[u8]) -> Option<([u8; 32], Arc<Flight>)> {

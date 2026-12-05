@@ -27,6 +27,14 @@ use tokio::io::Interest;
 pub(crate) trait Admission: Send + Sync + 'static {
     /// `datagram` is already unmasked. Returning `false` drops it without a trace.
     fn admit(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool;
+
+    /// Whether a datagram from `remote` that was just admitted begins a connection
+    /// whose first flight this side verified from that address: the one kind of
+    /// datagram from an address without a connection that is known to come from a
+    /// client.
+    fn begins(&self, _shape: Shape, _datagram: &[u8], _remote: SocketAddr) -> bool {
+        false
+    }
 }
 
 /// Datagram counters of one socket.
@@ -264,6 +272,14 @@ impl Wake for PortWaker {
 
 /// For each client address of a server with several sockets, the socket it was last
 /// heard on. Entries exist only for sockets other than the first.
+///
+/// A datagram gets an entry by passing the socket's filter, which needs no key: a
+/// recorded datagram passes it from any source address somebody writes on it. So a
+/// full table first gives up entries of addresses that no connection is known at,
+/// and only a client costs a connected client its entry: an address with a
+/// connection, or one whose datagram is a verified first flight. For the others a
+/// full table is searched at most once per second unless a whole share of it can
+/// go, so that made-up addresses cost no search each.
 pub(crate) struct ReplyPorts {
     map: RwLock<HashMap<SocketAddr, ReplyEntry>>,
     /// The connections to tell when their client is heard on another socket.
@@ -276,6 +292,15 @@ pub(crate) struct ReplyPorts {
     /// The size at which the next sweep for expired entries runs.
     sweep_at: AtomicUsize,
     evicted: AtomicU64,
+    /// Datagrams that got no entry: the table was full, and nothing could go for them.
+    refused: AtomicU64,
+    /// Entries of addresses without a connection, at most: those the last search of
+    /// a full table left, and every entry made since.
+    spare: AtomicUsize,
+    /// The second of the last search of a full table, plus one; 0: none yet.
+    searched: AtomicU32,
+    /// Searches of a full table.
+    searches: AtomicU64,
     started: Instant,
 }
 
@@ -307,6 +332,10 @@ impl ReplyPorts {
             capacity: capacity.max(1),
             sweep_at: AtomicUsize::new(REPLY_PORTS_MIN_SWEEP),
             evicted: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            spare: AtomicUsize::new(0),
+            searched: AtomicU32::new(0),
+            searches: AtomicU64::new(0),
             started: Instant::now(),
         }
     }
@@ -344,6 +373,21 @@ impl ReplyPorts {
         paths.insert(Self::key(remote), Arc::downgrade(kick));
     }
 
+    /// The client of the connection that `kick` belongs to is at `remote` now and
+    /// no longer at `before`.
+    pub(crate) fn moved_to(&self, before: SocketAddr, remote: SocketAddr, kick: &Arc<PathKick>) {
+        let (before, remote) = (Self::key(before), Self::key(remote));
+        let mut paths = self.paths.lock().unwrap();
+        // Another connection may have come from the old address since.
+        if paths
+            .get(&before)
+            .is_some_and(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
+        {
+            paths.remove(&before);
+        }
+        paths.insert(remote, Arc::downgrade(kick));
+    }
+
     /// The client at `key` changed socket.
     fn moved(&self, key: SocketAddr) {
         let mut paths = self.paths.lock().unwrap();
@@ -358,12 +402,19 @@ impl ReplyPorts {
         }
     }
 
-    /// An admitted datagram from `remote` arrived on socket `index`.
-    fn heard(&self, remote: SocketAddr, index: usize) {
-        self.heard_at(remote, index, self.now());
+    /// An admitted datagram from `remote` arrived on socket `index`; `flight` says
+    /// that it was a verified first flight.
+    fn heard(&self, remote: SocketAddr, index: usize, flight: bool) {
+        self.note(remote, index, self.now(), flight);
     }
 
+    /// [`ReplyPorts::heard`] at second `now` for a datagram that is no first flight.
+    #[cfg(test)]
     pub(crate) fn heard_at(&self, remote: SocketAddr, index: usize, now: u32) {
+        self.note(remote, index, now, false);
+    }
+
+    fn note(&self, remote: SocketAddr, index: usize, now: u32, flight: bool) {
         let key = Self::key(remote);
         {
             let map = self.map.read().unwrap();
@@ -391,41 +442,16 @@ impl ReplyPorts {
             return;
         }
         if !map.contains_key(&key) {
-            if map.len() >= self.sweep_at.load(Ordering::Relaxed).min(self.capacity) {
-                let ttl = self.ttl;
-                map.retain(|_, entry| {
-                    now.saturating_sub(entry.seen.load(Ordering::Relaxed)) <= ttl
-                });
-                self.sweep_at.store(
-                    (map.len() * 2).max(REPLY_PORTS_MIN_SWEEP),
-                    Ordering::Relaxed,
-                );
-            }
-            // Full of clients that are still there: the ones heard longest ago go. A
-            // client that is still there gets its entry back with its next datagram,
-            // whereas a client that never got one would be answered from a port it
-            // does not listen to. A sixteenth of the table at once, so that a full
-            // table is not searched for every new client.
             if map.len() >= self.capacity {
-                let mut seen: Vec<u32> = map
-                    .values()
-                    .map(|entry| entry.seen.load(Ordering::Relaxed))
-                    .collect();
-                let count = (seen.len() / EVICTION_SHARE).max(1);
-                let (older, cutoff, _) = seen.select_nth_unstable(count - 1);
-                let cutoff = *cutoff;
-                // Times are whole seconds, and many clients are heard in the same
-                // one: every entry older than the cutoff goes, and of those heard in
-                // the second of the cutoff only as many as are still missing.
-                let mut ties = count - older.iter().filter(|seen| **seen < cutoff).count();
-                map.retain(|_, entry| {
-                    let seen = entry.seen.load(Ordering::Relaxed);
-                    let goes = seen < cutoff || (seen == cutoff && ties > 0);
-                    ties -= usize::from(goes && seen == cutoff);
-                    !goes
-                });
-                self.evicted.fetch_add(count as u64, Ordering::Relaxed);
+                if !self.make_room(&mut map, key, now, flight) {
+                    // Answered from the first socket.
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            } else if map.len() >= self.sweep_at.load(Ordering::Relaxed) {
+                self.sweep(&mut map, now);
             }
+            self.spare.fetch_add(1, Ordering::Relaxed);
         }
         let before = map.insert(
             key,
@@ -441,12 +467,108 @@ impl ReplyPorts {
         }
     }
 
+    /// Drops the entries that lapsed.
+    fn sweep(&self, map: &mut HashMap<SocketAddr, ReplyEntry>, now: u32) {
+        let ttl = self.ttl;
+        map.retain(|_, entry| now.saturating_sub(entry.seen.load(Ordering::Relaxed)) <= ttl);
+        self.sweep_at.store(
+            (map.len() * 2).max(REPLY_PORTS_MIN_SWEEP),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Makes room in a full table for the new address `key`, and returns whether
+    /// there is room now. `flight` says that the address sent a verified first
+    /// flight.
+    ///
+    /// Entries that lapsed go first. Full of clients that are still there, the ones
+    /// heard longest ago go: a client that is still there gets its entry back with
+    /// its next datagram, whereas a client that never got one would be answered from
+    /// a port it does not listen to. A sixteenth of the table at once, so that a full
+    /// table is not searched for every new client.
+    ///
+    /// Entries of addresses without a connection go before the others. Entries of
+    /// connected clients only go for a client: an address with a connection or with
+    /// a first flight. For any other address the table is only searched when a whole
+    /// share of it may go, or once in a second: what such an address costs must not
+    /// grow with the table.
+    fn make_room(
+        &self,
+        map: &mut HashMap<SocketAddr, ReplyEntry>,
+        key: SocketAddr,
+        now: u32,
+        flight: bool,
+    ) -> bool {
+        let share = (map.len() / EVICTION_SHARE).max(1);
+        let paths = self.paths.lock().unwrap();
+        let connected =
+            |key: &SocketAddr| paths.get(key).is_some_and(|kick| kick.strong_count() > 0);
+        let client = flight || connected(&key);
+        if !client
+            && self.spare.load(Ordering::Relaxed) < share
+            && self.searched.load(Ordering::Relaxed) == now.saturating_add(1)
+        {
+            return false;
+        }
+        self.searched
+            .store(now.saturating_add(1), Ordering::Relaxed);
+        self.searches.fetch_add(1, Ordering::Relaxed);
+        self.sweep(map, now);
+        if map.len() < self.capacity {
+            return true;
+        }
+
+        // Addresses without a connection sort before connected clients, and within
+        // each by the second they were last heard in.
+        const CONNECTED: u64 = 1 << 32;
+        let rank = |key: &SocketAddr, entry: &ReplyEntry| {
+            u64::from(entry.seen.load(Ordering::Relaxed))
+                | if connected(key) { CONNECTED } else { 0 }
+        };
+        let mut ranks: Vec<u64> = map.iter().map(|(key, entry)| rank(key, entry)).collect();
+        let spare = ranks.iter().filter(|rank| **rank < CONNECTED).count();
+        if !client {
+            ranks.retain(|rank| *rank < CONNECTED);
+        }
+        let count = share.min(ranks.len());
+        self.spare
+            .store(spare.saturating_sub(count), Ordering::Relaxed);
+        if count == 0 {
+            return false;
+        }
+        let (older, cutoff, _) = ranks.select_nth_unstable(count - 1);
+        let cutoff = *cutoff;
+        // Times are whole seconds, and many clients are heard in the same one:
+        // every entry before the cutoff goes, and of those at the cutoff only as
+        // many as are still missing.
+        let mut ties = count - older.iter().filter(|rank| **rank < cutoff).count();
+        map.retain(|key, entry| {
+            let rank = rank(key, entry);
+            let goes = rank < cutoff || (rank == cutoff && ties > 0);
+            ties -= usize::from(goes && rank == cutoff);
+            !goes
+        });
+        self.evicted.fetch_add(count as u64, Ordering::Relaxed);
+        true
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.map.read().unwrap().len()
     }
 
+    /// How often a full table was searched for entries to evict.
+    #[cfg(test)]
+    pub(crate) fn searches(&self) -> u64 {
+        self.searches.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn evicted(&self) -> u64 {
         self.evicted.load(Ordering::Relaxed)
+    }
+
+    /// Datagrams from addresses without a connection that got no entry.
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
     }
 }
 
@@ -609,17 +731,26 @@ impl BudSocket {
     }
 
     /// Unmasks and filters every datagram in one receive buffer, compacting the survivors
-    /// to the front so they stay aligned to `meta.stride`. Returns whether any is left.
-    fn filter(&self, buf: &mut [u8], meta: &mut RecvMeta) -> bool {
+    /// to the front so they stay aligned to `meta.stride`. Returns whether any is left,
+    /// and whether one of them is a verified first flight ([`Admission::begins`]; only
+    /// asked of a socket with a reply table).
+    fn filter(&self, buf: &mut [u8], meta: &mut RecvMeta) -> (bool, bool) {
         let total = meta.len.min(buf.len());
         let stride = if meta.stride == 0 { total } else { meta.stride };
         let (mut read, mut write) = (0, 0);
+        let mut flight = false;
         while read < total {
             let len = stride.min(total - read);
             let datagram = &mut buf[read..read + len];
             self.counters.received.fetch_add(1, Ordering::Relaxed);
             let keep = match self.mask.unmask(datagram) {
-                Some(shape) => self.admission.admit(shape, datagram, meta.addr),
+                Some(shape) => {
+                    let keep = self.admission.admit(shape, datagram, meta.addr);
+                    if keep && shape == Shape::Long && self.replies.is_some() {
+                        flight |= self.admission.begins(shape, datagram, meta.addr);
+                    }
+                    keep
+                }
                 None => false,
             };
             if keep {
@@ -637,7 +768,7 @@ impl BudSocket {
             // quinn splits buffers by `stride`; zero would never make progress.
             meta.stride = write;
         }
-        write > 0
+        (write > 0, flight)
     }
 
     /// What every receive buffer goes through: `index` is the socket it was read from.
@@ -649,14 +780,15 @@ impl BudSocket {
             meta.addr = shared.canonical();
             Some((shared, port))
         });
-        if !self.filter(buf, meta) {
+        let (any, flight) = self.filter(buf, meta);
+        if !any {
             return;
         }
         if let Some((shared, port)) = server_port {
             shared.accepted_from(port);
         }
         if let Some(replies) = &self.replies {
-            replies.heard(meta.addr, index);
+            replies.heard(meta.addr, index, flight);
         }
     }
 
@@ -827,7 +959,7 @@ impl AsyncUdpSocket for BudSocket {
             if let Some((hop, now)) = &mut hop {
                 // After the send: quinn offers a refused transmit again, and it must
                 // count once.
-                hop.sent(*now);
+                hop.sent(*now, segments.min(u64::from(u32::MAX)) as u32);
             }
             self.counters.sent.fetch_add(segments, Ordering::Relaxed);
             Ok(())

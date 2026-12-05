@@ -240,13 +240,13 @@ fn a_probe_is_due_when_data_arrived_and_nothing_asked_for_an_acknowledgement() {
     let start = Instant::now();
     let at = |millis: u64| start + Duration::from_millis(millis);
     let pause = || Duration::from_millis(1200);
-    let mut watch = ProbeWatch::new(7, at(0));
+    let mut watch = ProbeWatch::new(7, at(0), Duration::from_millis(1500));
     // A tunnel that never carried relay data sends nothing, whatever it sends itself.
     for millis in (0..60_000).step_by(100) {
         assert!(!watch.check(0, 7 + millis / 20_000, false, at(millis), pause));
     }
     // Data arrives while the client's last frame that asked for an acknowledgement
-    // is long ago: a probe at once. (The first pause is the longest of the range.)
+    // is long ago: a probe at once.
     assert!(watch.check(5, 9, false, at(60_000), pause));
     // The probe is such a frame. More data keeps arriving: one probe per pause length.
     assert!(!watch.check(6, 10, false, at(60_100), pause));

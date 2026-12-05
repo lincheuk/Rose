@@ -576,7 +576,11 @@ impl Tunnel {
             period = period.min(hop_tick(silence));
             (
                 AckWatch::new(hop.generation(), hop.acked(), asked(&stats)),
-                ProbeWatch::new(asked(&stats), Instant::now()),
+                ProbeWatch::new(
+                    asked(&stats),
+                    Instant::now(),
+                    random_between(PROBE_PAUSE.0, PROBE_PAUSE.1),
+                ),
             )
         });
         let mut tick = tokio::time::interval(period);
@@ -776,6 +780,13 @@ impl AckWatch {
     ) -> Option<u64> {
         if generation != self.generation || acked != self.acked {
             // A new port gets its own time, whichever rule took the client there.
+            //
+            // Frames sent since the last look start no time when a packet was also
+            // acknowledged since: the two numbers do not say whether the
+            // acknowledgement covered them, and a connection that falls silent
+            // with everything acknowledged must not leave its port for that. If it
+            // did not cover them, quinn sends them again after its probe timeout,
+            // and the time starts there.
             self.generation = generation;
             self.acked = acked;
             self.asked = asked;
@@ -823,13 +834,14 @@ struct ProbeWatch {
 }
 
 impl ProbeWatch {
-    fn new(asked: u64, now: Instant) -> Self {
+    /// `pause` is the time before the first probe, drawn like every later one.
+    fn new(asked: u64, now: Instant, pause: Duration) -> Self {
         Self {
             progress: 0,
             pending: false,
             asked,
             asked_at: now,
-            pause: PROBE_PAUSE.1,
+            pause,
         }
     }
 

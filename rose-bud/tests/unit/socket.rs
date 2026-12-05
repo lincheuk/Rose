@@ -732,6 +732,136 @@ fn a_change_of_socket_kicks_the_connection_of_that_client() {
     assert_eq!(replies.get(client), 1);
 }
 
+/// Whoever writes source addresses on recorded datagrams fills the table with
+/// addresses that no connection is known at. Those make room for each other; the
+/// entries of connected clients stay, however long ago they were heard.
+#[test]
+fn a_full_reply_table_keeps_the_entries_of_connected_clients() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(3600), 64);
+    let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
+    let forged = |index: u16| SocketAddr::new("203.0.113.9".parse().unwrap(), 1000 + index);
+    // Eight quiet clients with connections, heard first.
+    let kicks: Vec<_> = (0..8)
+        .map(|index| {
+            let kick = Arc::new(PathKick::default());
+            replies.watch(client(index), &kick);
+            replies.heard_at(client(index), 1, 0);
+            kick
+        })
+        .collect();
+    // Many times the table's size from addresses nobody is at.
+    for index in 0..1000 {
+        replies.heard_at(forged(index), 2, 1 + u32::from(index) / 100);
+    }
+    assert_eq!(replies.len(), 64);
+    assert!(replies.evicted() > 900);
+    assert_eq!(replies.refused(), 0);
+    // A sixteenth of the table went with every search: four entries.
+    assert!(
+        (230..=240).contains(&replies.searches()),
+        "{}",
+        replies.searches()
+    );
+    for index in 0..8 {
+        assert_eq!(replies.get(client(index)), 1, "client {index}");
+    }
+    // The newest of the others are the ones still there.
+    assert_eq!(replies.get(forged(999)), 2);
+    assert_eq!(replies.get(forged(0)), 0);
+
+    // A connection that ended protects nothing.
+    drop(kicks);
+    for index in 1000..2000 {
+        replies.heard_at(forged(index), 2, 20);
+    }
+    assert!((0..8).all(|index| replies.get(client(index)) == 0));
+}
+
+/// A table full of connected clients has no room for an address without a
+/// connection, and makes room for one more connected client as before.
+#[test]
+fn a_reply_table_full_of_connected_clients_refuses_other_addresses() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(3600), 32);
+    let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
+    let connect = |index: u16| {
+        let kick = Arc::new(PathKick::default());
+        replies.watch(client(index), &kick);
+        kick
+    };
+    let kicks: Vec<_> = (0..32)
+        .map(|index| {
+            let kick = connect(index);
+            replies.heard_at(client(index), 1, u32::from(index));
+            kick
+        })
+        .collect();
+    let forged = |index: u16| SocketAddr::new("203.0.113.9".parse().unwrap(), 4000 + index);
+    replies.heard_at(forged(0), 2, 40);
+    assert_eq!((replies.get(forged(0)), replies.len()), (0, 32));
+    assert_eq!((replies.refused(), replies.evicted()), (1, 0));
+    assert!((0..32).all(|index| replies.get(client(index)) == 1));
+    // That took one search of the table. However many more of them come in that
+    // second, it is not searched again; in the next second once more.
+    assert_eq!(replies.searches(), 1);
+    for index in 1..500 {
+        replies.heard_at(forged(index), 2, 40);
+    }
+    assert_eq!((replies.searches(), replies.refused()), (1, 500));
+    replies.heard_at(forged(500), 2, 41);
+    replies.heard_at(forged(501), 2, 41);
+    assert_eq!((replies.searches(), replies.refused()), (2, 502));
+    assert_eq!((replies.len(), replies.evicted()), (32, 0));
+
+    // A verified first flight is a client's: the two heard longest ago give way.
+    let begins = addr("198.51.100.20:6000");
+    replies.note(begins, 2, 41, true);
+    assert_eq!(replies.get(begins), 2);
+    assert_eq!((replies.len(), replies.evicted()), (31, 2));
+    assert_eq!((replies.get(client(0)), replies.get(client(1))), (0, 0));
+    assert_eq!(replies.get(client(2)), 1);
+    // So is a connected client that comes without an entry. One slot is free.
+    let _one_more = connect(32);
+    replies.heard_at(client(32), 3, 41);
+    assert_eq!((replies.get(client(32)), replies.len()), (3, 32));
+    replies.heard_at(client(0), 3, 42);
+    assert_eq!(replies.get(client(0)), 3);
+    // A share of the table went, two entries: first that of the first flight, of
+    // which no connection came, then the connected client heard longest ago.
+    assert_eq!(replies.get(begins), 0);
+    assert_eq!((replies.len(), replies.evicted()), (31, 4));
+    assert_eq!((replies.get(client(2)), replies.get(client(3))), (0, 1));
+    drop(kicks);
+}
+
+/// A connection whose client has a new address is kicked for changes of socket at
+/// that address, and its entry there is kept like that of any connected client.
+#[test]
+fn the_reply_table_follows_a_connection_to_a_new_address() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let (before, after) = (addr("198.51.100.7:4000"), addr("198.51.100.7:4711"));
+    let kick = Arc::new(PathKick::default());
+    replies.watch(before, &kick);
+    // Heard at the new address before anybody said so: no kick.
+    replies.heard_at(after, 1, 1);
+    assert!(!kick.open());
+    replies.moved_to(before, after, &kick);
+    replies.heard_at(after, 2, 2);
+    assert!(kick.open());
+    assert_eq!(replies.paths.lock().unwrap().len(), 1);
+
+    // The old address may belong to another connection by then: that one stays.
+    let other = Arc::new(PathKick::default());
+    replies.watch(before, &other);
+    let third = addr("198.51.100.7:5000");
+    replies.moved_to(before, third, &kick);
+    replies.heard_at(before, 1, 3);
+    assert!(other.open());
+    assert_eq!(replies.paths.lock().unwrap().len(), 3);
+}
+
 #[test]
 fn the_segmentation_limit_only_falls() {
     assert_eq!(fold_gso(64, 64), 64);

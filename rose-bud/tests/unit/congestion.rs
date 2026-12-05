@@ -868,11 +868,12 @@ fn the_ack_witness_is_otherwise_the_wrapped_controller() {
     let _ = take_pacing_wake();
 }
 
-/// A kick opens the window of a wrapped controller for a few packets, whatever the
-/// controller says, and not twice in a row.
+/// A kick opens the window of a wrapped controller for a few datagrams beyond what is
+/// in flight, whatever the controller says, and not twice in a row.
 #[test]
 fn a_kick_lets_a_few_packets_past_a_closed_window() {
     let now = Instant::now();
+    let mtu = u64::from(MTU);
     for (inner, kind) in [
         (Some(bbr_factory()), "bbr"),
         (None, "cubic"),
@@ -888,18 +889,44 @@ fn a_kick_lets_a_few_packets_past_a_closed_window() {
         assert!(closed < u64::MAX / 2, "{kind}");
         assert!(!kick.open());
 
-        assert!(kick.kick(), "{kind}");
-        assert_eq!(controller.window(), u64::MAX, "{kind}");
-        // A clone (quinn clones the controller for a new path) sees the same kick.
-        assert_eq!(controller.clone_box().window(), u64::MAX, "{kind}");
-        for sent in 0..KICK_PACKETS {
-            assert_eq!(controller.window(), u64::MAX, "{kind}: packet {sent}");
-            controller.on_sent(now, 1200, u64::from(sent));
+        // A window that is full and more: nothing was acknowledged for a while.
+        let mut flight = 0;
+        while flight <= closed {
+            controller.on_sent(now, mtu, flight / mtu);
+            flight += mtu;
         }
+        let closed = controller.window();
+        assert!(closed < u64::MAX / 2 && closed <= flight, "{kind}");
+
+        assert!(kick.kick(), "{kind}");
+        // quinn sends a datagram while what is in flight and the datagram stay below
+        // the window, and reports a call's datagrams together after the last: the
+        // window alone has to stop the third.
+        let window = controller.window();
+        assert_eq!(
+            window,
+            flight + (u64::from(KICK_PACKETS) + 1) * mtu,
+            "{kind}"
+        );
+        let fit = (0..10)
+            .take_while(|sent| flight + (sent + 1) * mtu < window)
+            .count();
+        assert_eq!(fit, KICK_PACKETS as usize, "{kind}");
+        // A clone (quinn clones the controller for a new path) sees the same kick, with
+        // nothing in flight on its path.
+        let clone = controller.clone_box().window();
+        assert!(
+            clone >= (u64::from(KICK_PACKETS) + 1) * mtu && clone < u64::MAX / 2,
+            "{kind}"
+        );
+
+        // One call with both datagrams ends the kick.
+        controller.on_sent(now, fit as u64 * mtu, 100);
+        flight += fit as u64 * mtu;
         assert!(!kick.open(), "{kind}");
-        assert!(controller.window() < u64::MAX / 2, "{kind}");
+        assert!(controller.window() <= flight, "{kind}");
         // More packets do not take the count below zero.
-        controller.on_sent(now, 1200, 9);
+        controller.on_sent(now, mtu, 101);
         assert!(!kick.open());
 
         // Not again within a moment: a peer whose reply port somebody moves back and
@@ -912,6 +939,38 @@ fn a_kick_lets_a_few_packets_past_a_closed_window() {
     assert!(kick.kick());
     std::thread::sleep(KICK_INTERVAL + Duration::from_millis(20));
     assert!(kick.kick());
+    let _ = take_pacing_wake();
+}
+
+/// What a kick lets out is counted in datagrams, whatever the size of the packets and
+/// however many a call sent, and from what is in flight as quinn last gave it.
+#[test]
+fn a_kick_counts_datagrams_and_follows_what_is_in_flight() {
+    let now = Instant::now();
+    let mtu = u64::from(MTU);
+    let kick = Arc::new(PathKick::default());
+    let factory = AckWitness::kicked(Some(bbr_factory()), kick.clone());
+    let mut controller = factory.build(now, MTU);
+    let room = (u64::from(KICK_PACKETS) + 1) * mtu;
+
+    // An acknowledgement says what is in flight; a loss and a packet change it.
+    controller.on_end_acks(now, 1_000_000, false, Some(1));
+    controller.on_congestion_event(now, now, false, 100_000);
+    controller.on_sent(now, 3 * mtu, 2);
+    let flight = 900_000 + 3 * mtu;
+    assert!(controller.window() < flight);
+
+    assert!(kick.kick());
+    assert_eq!(controller.window(), flight + room);
+    // A small packet alone (an acknowledgement, the probe) is one datagram: one more
+    // may follow it.
+    controller.on_sent(now, 60, 3);
+    assert!(kick.open());
+    assert_eq!(controller.window(), flight + 60 + room - mtu);
+    // A call that sent more than were left ends the kick all the same.
+    controller.on_sent(now, 10 * mtu, 13);
+    assert!(!kick.open());
+    assert!(controller.window() < flight);
     let _ = take_pacing_wake();
 }
 

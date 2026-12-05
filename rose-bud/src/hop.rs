@@ -383,10 +383,12 @@ impl Hop {
         SocketAddr::new(self.shared.canonical.ip(), self.current())
     }
 
-    /// The datagram [`Hop::destination`] was asked for left at `now`.
-    pub(crate) fn sent(&mut self, now: Instant) {
-        self.unanswered = self.unanswered.saturating_add(1);
-        if self.unanswered == UNANSWERED_DATAGRAMS {
+    /// The `datagrams` that [`Hop::destination`] was asked for left at `now`: one,
+    /// or several that the socket sent in one call.
+    pub(crate) fn sent(&mut self, now: Instant, datagrams: u32) {
+        let before = self.unanswered;
+        self.unanswered = before.saturating_add(datagrams);
+        if before < UNANSWERED_DATAGRAMS && self.unanswered >= UNANSWERED_DATAGRAMS {
             self.third_at = Some(now);
         }
     }

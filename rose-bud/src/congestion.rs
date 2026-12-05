@@ -704,9 +704,9 @@ pub fn controller_kind(connection: &quinn::Connection) -> Option<CongestionContr
 /// and the one whose acknowledgement tells the sender what was lost, would wait for
 /// the timer.
 ///
-/// A kick opens the window for [`KICK_PACKETS`] packets. On a client it is given when
-/// the acknowledgement rule asks for another port, on a server when a client is heard
-/// on another port than before.
+/// A kick opens the window for [`KICK_PACKETS`] datagrams beyond what is in flight. On
+/// a client it is given when the acknowledgement rule asks for another port, on a
+/// server when a client is heard on another port than before.
 #[derive(Default)]
 pub(crate) struct PathKick {
     /// Packets that may still leave past the window.
@@ -718,8 +718,12 @@ pub(crate) struct PathKick {
     started: OnceLock<Instant>,
 }
 
-/// Packets a kick lets out. With segmentation offload quinn looks at the window for
-/// the next datagram before it reports the previous one as sent, so one more may go.
+/// Datagrams a kick lets out.
+///
+/// quinn builds up to ten datagrams in one call when the socket segments for it. It
+/// asks for the window before each of them, but reports them as sent together, after
+/// the last. A count of what was sent can therefore not end a kick inside such a
+/// call: the window itself has to (see [`Witnessed`]).
 pub(crate) const KICK_PACKETS: u32 = 2;
 
 /// A connection is kicked at most this often: whoever can move a client's reply port
@@ -749,15 +753,21 @@ impl PathKick {
 
     /// Whether packets may leave past the window right now.
     pub(crate) fn open(&self) -> bool {
-        self.packets.load(Ordering::Relaxed) > 0
+        self.left() > 0
     }
 
-    fn sent(&self) {
+    /// Datagrams that may still leave past the window.
+    fn left(&self) -> u32 {
+        self.packets.load(Ordering::Relaxed)
+    }
+
+    /// `datagrams` were sent.
+    fn sent(&self, datagrams: u32) {
         if self.open() {
             let _ = self
                 .packets
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |packets| {
-                    packets.checked_sub(1)
+                    Some(packets.saturating_sub(datagrams))
                 });
         }
     }
@@ -812,19 +822,41 @@ impl ControllerFactory for AckWitness {
             inner: self.inner.clone().build(now, current_mtu),
             hop: self.hop.clone(),
             kick: self.kick.clone(),
+            mtu: current_mtu,
+            flight: 0,
         })
     }
 }
 
+/// The window of a kick is what is in flight and [`KICK_PACKETS`] datagrams, not a
+/// window without bound: quinn asks for the window before every datagram of a call
+/// and says what it sent after the last one, so that a window without bound let a
+/// whole call out, and the next one too when the count stood at one after the first
+/// (twenty datagrams where two were meant, and without quinn's pacer, which is off
+/// for a window that large).
+///
+/// quinn does not tell a controller what is in flight when it asks for the window,
+/// so that is followed here: the number quinn gives with every acknowledgement,
+/// plus what was sent since, less what was declared lost since. Packets that carry
+/// nothing but acknowledgements are sent but not in flight, which makes the number
+/// too high by their few bytes; a probe for the path's MTU is in flight but not
+/// reported as sent, which makes it too low by one packet, so that a kick lets one
+/// datagram out and not two. The count of datagrams sent ends a kick whatever this
+/// number is, at the latest with the first call that sent that many.
 struct Witnessed {
     inner: Box<dyn Controller>,
     hop: Option<Arc<HopShared>>,
     kick: Arc<PathKick>,
+    mtu: u16,
+    /// Bytes in flight, as far as a controller is told.
+    flight: u64,
 }
 
 impl Controller for Witnessed {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        self.kick.sent();
+        let datagrams = bytes.div_ceil(u64::from(self.mtu.max(1)));
+        self.kick.sent(datagrams.min(u64::from(u32::MAX)) as u32);
+        self.flight = self.flight.saturating_add(bytes);
         self.inner.on_sent(now, bytes, last_packet_number);
     }
 
@@ -849,6 +881,7 @@ impl Controller for Witnessed {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+        self.flight = in_flight;
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }
@@ -860,21 +893,28 @@ impl Controller for Witnessed {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        self.flight = self.flight.saturating_sub(lost_bytes);
         self.inner
             .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu;
         self.inner.on_mtu_update(new_mtu);
     }
 
-    /// Without bound while a kick lasts: quinn compares the bytes in flight with this,
-    /// and switches its own pacer off for a window this large.
+    /// While a kick lasts, room for the datagrams it still lets out beyond what is in
+    /// flight. quinn sends a datagram while what is in flight and the datagram stay
+    /// below the window, hence one datagram more than are to go.
     fn window(&self) -> u64 {
-        if self.kick.open() {
-            return u64::MAX;
+        let window = self.inner.window();
+        match self.kick.left() {
+            0 => window,
+            left => {
+                let room = (u64::from(left) + 1) * u64::from(self.mtu);
+                window.max(self.flight.saturating_add(room))
+            }
         }
-        self.inner.window()
     }
 
     fn metrics(&self) -> quinn::congestion::ControllerMetrics {
@@ -882,10 +922,13 @@ impl Controller for Witnessed {
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
+        // quinn clones the controller for a new path, on which nothing is in flight.
         Box::new(Self {
             inner: self.inner.clone_box(),
             hop: self.hop.clone(),
             kick: self.kick.clone(),
+            mtu: self.mtu,
+            flight: 0,
         })
     }
 

@@ -61,7 +61,7 @@ impl Rig {
     /// The port the datagram sent at `millis` goes to; the send succeeds.
     fn send(&mut self, millis: u64) -> u16 {
         let port = self.ask(millis);
-        self.hop.sent(self.at(millis));
+        self.hop.sent(self.at(millis), 1);
         port
     }
 
@@ -186,7 +186,7 @@ fn the_drawn_time_lies_in_the_range() {
                 changed_at = Some(millis);
                 break;
             }
-            hop.sent(now);
+            hop.sent(now, 1);
         }
         let changed_at = changed_at.expect("a change within two seconds");
         assert!(
@@ -270,6 +270,28 @@ fn silence_needs_three_datagrams_and_the_time_since_the_third() {
     rig.send(1);
     assert_eq!(rig.ask(60_000), 443);
     assert_eq!(rig.stats().silence, 0);
+}
+
+/// A socket that segments sends several datagrams in one call. They count as what
+/// they are.
+#[test]
+fn datagrams_sent_in_one_call_count_one_by_one() {
+    let mut rig = Rig::new("443,20000-20002", 443, None);
+    assert_eq!(rig.ask(0), 443);
+    rig.hop.sent(rig.at(0), 10);
+    assert_eq!(rig.ask(1_999), 443);
+    assert_ne!(rig.send(2_000), 443);
+    assert_eq!(rig.stats().silence, 1);
+
+    // The time counts from the call that sent the third, not from a later one.
+    let mut rig = Rig::new("443,20000-20002", 443, None);
+    rig.send(0);
+    assert_eq!(rig.ask(1_000), 443);
+    rig.hop.sent(rig.at(1_000), 2);
+    assert_eq!(rig.ask(1_500), 443);
+    rig.hop.sent(rig.at(1_500), 10);
+    assert_eq!(rig.ask(2_999), 443);
+    assert_ne!(rig.send(3_000), 443);
 }
 
 #[test]

@@ -456,7 +456,7 @@ impl<D: Dialer + 'static> BudServer<D> {
     pub async fn serve_connection(&self, mut incoming: BudIncoming) -> Result<()> {
         let config = &self.inner.config;
         let connection = incoming.connection.clone();
-        let path_kick = incoming.path_kick.take();
+        let mut path_watch = incoming.path_kick.take();
         let hello = Hello::decode(&incoming.client_hello).unwrap_or_default();
         let context = SessionContext {
             peer: Some(incoming.remote_address),
@@ -519,7 +519,8 @@ impl<D: Dialer + 'static> BudServer<D> {
         // carrying one direction. A probe goes after the packets the kick let out: its
         // acknowledgement tells this side what of its own was lost on the old port,
         // also when it has nothing more to send (section 15.2 of `PROTOCOL.md`).
-        let moved = path_kick.map(|kick| {
+        let moved = path_watch.as_ref().map(|watch| {
+            let kick = watch.kick.clone();
             let connection = connection.clone();
             tokio::spawn(async move {
                 loop {
@@ -534,6 +535,12 @@ impl<D: Dialer + 'static> BudServer<D> {
         });
 
         while let Ok((send, recv)) = connection.accept_bi().await {
+            // The reply table knows the client at the address of its first flight.
+            // quinn follows a client whose address changes without a word; a new
+            // request is where this side looks.
+            if let Some(watch) = &mut path_watch {
+                watch.follow(connection.remote_address());
+            }
             let server = self.clone();
             let context = context.clone();
             let confirmed = confirmed.clone();
@@ -642,6 +649,7 @@ impl<D: Dialer + 'static> BudServer<D> {
             total.ports += stats.ports;
             total.reply_ports += stats.reply_ports;
             total.reply_ports_evicted += stats.reply_ports_evicted;
+            total.reply_ports_refused += stats.reply_ports_refused;
         }
         total
     }

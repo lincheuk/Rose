@@ -537,6 +537,12 @@ Client:
   rule**); and
   (b) when frames that must be acknowledged were sent and no packet was newly
   acknowledged for 2 seconds (the **acknowledgement rule**).
+  (This implementation looks every 100 ms at how many such frames were sent and how
+  many packets were acknowledged, and counts the 2 seconds from the first look that
+  finds more frames sent and nothing more acknowledged. Frames sent between an
+  acknowledgement and the look that finds it start no count of their own, since the
+  two numbers do not say whether that acknowledgement covered them; if it did not,
+  the count starts with their first retransmission, one probe timeout later.)
   Datagrams accepted from other ports of the set are processed, but do not count for
   (a). Rule (a) notices a port that is blocked in both directions, or towards the
   client. Rule (b) notices one that is blocked towards the server only: what the
@@ -575,9 +581,9 @@ So both sides send at once, past the congestion window:
   included), and a probe after it. The acknowledgement of that probe is what tells a
   server with nothing left to send that its last packets were lost.
 
-Each of the two is bounded to a few packets (this implementation: 2 to 3, at most once
-in 250 ms per connection), since a change of the server's reply port can be forced from
-outside (section 10).
+Each of the two is bounded to a few datagrams (this implementation: 2 beyond what is
+in flight, at most once in 250 ms per connection), since a change of the server's reply
+port can be forced from outside (section 10).
 
 ## 9. Replay protection
 
@@ -665,8 +671,23 @@ than the amplification limit of section 8 allows.
   that decrypted and were new is not part of this version. A client behind an address
   mapping that only admits ports it sent to then hears nothing until it sends again:
   its next acknowledgement, the probe of section 15.2 after a second or so, or its
-  keep-alive. Each such move also makes the server send a few packets past its
+  keep-alive. Each such move also makes the server send two datagrams past its
   congestion window, at most every 250 ms.
+* **Port sets: the table of reply ports can be filled.** The same recorded datagram
+  passes section 8 with any source address written on it, and each such address on a
+  port other than the first takes an entry in the server's table of reply ports. A
+  full table makes room, and the entries it gives up must not be those of clients:
+  a quiet client that lost its entry is answered from the first port until it sends
+  again. A server SHOULD therefore give up entries of addresses at which it knows no
+  connection before any other, and SHOULD let only a client take the entry of a
+  connected client: an address with a connection, or one whose datagram is a first
+  flight that passed section 8.1 from that address. (This implementation does both.
+  It knows a client at the address of its first flight and, once the client's
+  address changed, at the one it finds when the next request arrives; in between,
+  such a client's entry is one of those that go first. For an address that is no
+  client's a full table is searched when a sixteenth of it can go, and otherwise
+  once per second at most; a datagram that finds no room is answered from the first
+  port.)
 * **Port sets: what an observer can do.** A change of port is visible: the same client
   address continues an established exchange with a new port of the same server without
   a handshake-sized datagram, and all ports a client uses are linked by its unchanged
@@ -905,12 +926,23 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   acknowledgement rule counts those calls through a wrapper around the congestion
   controller. (4) The library builds no packet that asks for an acknowledgement, and
   while data waits no acknowledgement either, when `Controller::window` is not above
-  the bytes in flight: the same wrapper answers `u64::MAX` until `on_sent` was called
-  twice, to let the first packets out after a change of port (a window that large also
-  switches the library's pacer off for those packets). The server keeps, per client address, the socket it last heard from
-  (65 536 entries by default; when the table is full the sixteenth of it that was
-  heard longest ago makes room; an entry lapses after the idle timeout; `BudStats::reply_ports_evicted`); a client whose entry is gone is answered
-  from the first port until it sends again. A listener reads its ports in turn, at
+  the bytes in flight: the same wrapper answers the bytes in flight plus room for two
+  datagrams, to let the first packets out after a change of port. (5) The library
+  asks for the window before each datagram it builds and calls `Controller::on_sent`
+  once per call of `poll_transmit`, with the bytes of all datagrams of that call
+  (up to ten with segmentation offload); `Controller::on_end_acks` carries the bytes
+  in flight, and the wrapper follows them from there with what `on_sent` and
+  `on_congestion_event` report, so that the window of (4) closes inside a call. The
+  server keeps, per client address, the socket it last heard from
+  (65 536 entries by default; when the table is full a sixteenth of it makes room:
+  the entries heard longest ago among the addresses without a connection first, and
+  those of connected clients only for a connected client or a verified first flight;
+  an entry lapses after the idle timeout; `BudStats::reply_ports_evicted`,
+  `BudStats::reply_ports_refused`); a client whose entry is gone is answered
+  from the first port until it sends again. The library follows a client to a new
+  address without telling anybody; the server looks at the address when a request
+  arrives, and until then a change of port at the new address is not followed by
+  what section 8.3 has both sides send at once. A listener reads its ports in turn, at
   most 16 batches from one before the next, and reports to the library the smallest
   segmentation limit of its sockets. The tests in `tests/hopping.rs` MUST be re-run
   for every library upgrade.
@@ -1087,7 +1119,9 @@ effect at the receiver beyond the acknowledgement of the packet that carries it.
 sides of a deployment with a port set (section 8.3) send it, whether or not UDP is
 relayed:
 
-* A client with a port set sends one when relay data (STREAM or DATAGRAM frames)
+* A client with a port set sends one when relay data (STREAM or DATAGRAM frames;
+  this implementation counts every such frame, control datagrams and the server's
+  probes among them, so that a server's probe is answered with one a second later)
   arrived since its last probe and it sent nothing that asks for an acknowledgement
   for a time drawn uniformly between 1 and 1.5 seconds, unless something it sent is
   still waiting for its acknowledgement. That gives the acknowledgement rule something
@@ -1432,7 +1466,7 @@ nothing.
 | datagram forms | 0 compact, 1 full, 2 fragment, 3 control |
 | control operations | `0x01` FlowAck, `0x02` FlowReset, `0x03` Probe |
 | probe of a client with a port set | when data arrived and it asked for no acknowledgement for 1 to 1.5 s |
-| packets sent at once after a change of port | 2 to 3, at most once in 250 ms per connection |
+| datagrams sent at once after a change of port | 2, at most once in 250 ms per connection |
 | FlowAck repetition | at most once per 20 ms and flow |
 | FlowReset limit | burst 16, 20 per second, 100 ms per flow (the last 18 resets are remembered, which is all the limit lets through in 100 ms) |
 | flow identifier reuse | not before 5 s without use |

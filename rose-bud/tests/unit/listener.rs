@@ -155,6 +155,31 @@ fn a_valid_first_flight_is_admitted_once() {
     assert_eq!(count(&f.shared.counters.replayed), 1);
 }
 
+/// What a reply table takes for a client without a connection: the first flight
+/// that was verified, from the address it was verified from, while its handshake
+/// runs.
+#[test]
+fn a_verified_first_flight_begins_a_connection_from_its_address_only() {
+    let f = fixture();
+    let remote: SocketAddr = REMOTE.parse().unwrap();
+    let other: SocketAddr = "203.0.113.77:9".parse().unwrap();
+    let dcid = crypto::random_array();
+    let message = message1(&f, &f.user, unix_now(), 1, &payload(b"hello"));
+    let flight = first_flight(&f, &dcid, &message);
+
+    // Not before it was verified.
+    assert!(!f.shared.begins(Shape::Long, &flight, remote));
+    assert!(admit(&f, &flight));
+    assert!(f.shared.begins(Shape::Long, &flight, remote));
+    // The recorded datagram from elsewhere is let through, and is not a first flight.
+    assert!(f.shared.admit(Shape::Long, &flight, other));
+    assert!(!f.shared.begins(Shape::Long, &flight, other));
+    // Neither is an Initial packet for another connection id, or a short packet.
+    let unknown = first_flight(&f, &crypto::random_array(), &message);
+    assert!(!f.shared.begins(Shape::Long, &unknown, remote));
+    assert!(!f.shared.begins(Shape::Short, &flight, remote));
+}
+
 #[test]
 fn replay_under_another_connection_id() {
     let f = fixture();
