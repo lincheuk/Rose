@@ -63,6 +63,11 @@ struct Port {
     /// With several sockets: queues this socket for reading and wakes the endpoint
     /// driver.
     waker: Waker,
+    /// Reads of this socket that failed in a row.
+    errors: AtomicU32,
+    /// Set while the socket waits out [`RECEIVE_ERROR_PAUSE`]: it is not read, and
+    /// the task that ends the pause is the one thing that will ask for it again.
+    paused: Arc<AtomicBool>,
 }
 
 /// Which sockets may have something to read. Only built for more than one socket.
@@ -88,7 +93,7 @@ const READ_STREAK: u32 = 16;
 /// The number of the next socket set; see [`BudSocket::id`].
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 
-/// After this many failed reads in a row a socket set is read again only after
+/// After this many failed reads in a row a socket is read again only after
 /// [`RECEIVE_ERROR_PAUSE`].
 const RECEIVE_ERROR_STREAK: u32 = 8;
 const RECEIVE_ERROR_PAUSE: Duration = Duration::from_millis(20);
@@ -353,8 +358,6 @@ pub(crate) struct BudSocket {
     admission: Arc<dyn Admission>,
     counters: Arc<SocketCounters>,
     id: u64,
-    /// Reads that failed since the last one that did not.
-    receive_errors: AtomicU32,
 }
 
 /// Size requested for the kernel's send and receive buffers of a UDP socket.
@@ -461,6 +464,8 @@ impl BudSocket {
                 io: tokio::net::UdpSocket::from_std(socket)?,
                 state,
                 waker,
+                errors: AtomicU32::new(0),
+                paused: Arc::new(AtomicBool::new(false)),
             });
         }
         Ok(Self {
@@ -473,7 +478,6 @@ impl BudSocket {
             admission,
             counters,
             id: NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed),
-            receive_errors: AtomicU32::new(0),
         })
     }
 
@@ -550,13 +554,14 @@ impl BudSocket {
         }
     }
 
-    /// Reads from one socket; `Ok` is what quinn gets.
+    /// Reads from one socket: the number of buffers for quinn, and whether the read
+    /// found the socket empty behind them.
     fn recv_from(
         &self,
         index: usize,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, bool)> {
         let port = &self.ports[index];
         // quinn reads until a socket says that nothing is left, which at rates where
         // datagrams arrive one by one is a second system call for every datagram, to
@@ -565,6 +570,14 @@ impl BudSocket {
         // queue was empty. The read then ends like one that found nothing, which is
         // what makes tokio forget the readiness it took note of *before* the read; a
         // datagram that arrives later is reported anew.
+        //
+        // The kernel also ends a batch early for an error on a later datagram. A
+        // signal is not one of them: these sockets do not block, and a read that does
+        // not wait is not interrupted. What is left is an error of the socket itself
+        // that turns up between two datagrams of one batch, which for a socket
+        // without a peer address means no memory for the read. The datagrams behind
+        // it then wait for the next one to arrive, as they would have waited for
+        // memory.
         let capacity = bufs.len().min(meta.len()).min(BATCH_SIZE);
         let mut emptied = None;
         let read = port.io.try_io(Interest::READABLE, || {
@@ -575,47 +588,54 @@ impl BudSocket {
             }
             Ok(count)
         });
-        let count = match emptied {
-            Some(count) => count,
-            None => read?,
+        let (count, emptied) = match emptied {
+            Some(count) => (count, true),
+            None => (read?, false),
         };
         for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
             self.accept(index, buf, meta);
         }
         // Buffers emptied by the filter are reported with `len == 0`; quinn skips them
         // and polls again.
-        Ok(count)
+        Ok((count, emptied))
     }
 }
 
 impl BudSocket {
-    /// A read failed with something else than "nothing to read". The error is not
-    /// passed on: quinn ends the whole endpoint for it, and what a UDP socket reports
-    /// while reading (a message about an earlier datagram, no memory for this one) is
-    /// over with the next read. The read is not repeated at once either, as quinn's
-    /// own socket does it: should the error stay, that loop would never leave this
-    /// call and take the thread with it. The driver is asked to come back instead,
-    /// after everything else that waits for the thread; and after a pause once reads
-    /// keep failing, so that an error that does stay does not keep a processor busy
-    /// with nothing.
-    fn receive_failed(&self, cx: &mut Context) -> Poll<io::Result<usize>> {
+    /// A read of socket `index` failed with something else than "nothing to read".
+    /// The error is not passed on: quinn ends the whole endpoint for it, and what a
+    /// UDP socket reports while reading (a message about an earlier datagram, no
+    /// memory for this one) is over with the next read. The read is not repeated at
+    /// once either, as quinn's own socket does it: should the error stay, that loop
+    /// would never leave this call and take the thread with it. `waker` is asked to
+    /// bring the socket back instead: after everything else that waits for the
+    /// thread, and after a pause once its reads keep failing, so that an error that
+    /// does stay does not keep a processor busy with nothing. The pause is the
+    /// socket's own. The other sockets of a set are read meanwhile, and a socket
+    /// that pauses is not read, so that one pause has one task to end it.
+    fn receive_failed(&self, index: usize, waker: &Waker) {
         self.counters.receive_errors.fetch_add(1, Ordering::Relaxed);
-        if self.receive_errors.fetch_add(1, Ordering::Relaxed) < RECEIVE_ERROR_STREAK {
-            cx.waker().wake_by_ref();
-        } else {
-            let waker = cx.waker().clone();
+        let port = &self.ports[index];
+        let errors = port.errors.load(Ordering::Relaxed);
+        if errors < RECEIVE_ERROR_STREAK {
+            port.errors.store(errors + 1, Ordering::Relaxed);
+            waker.wake_by_ref();
+        } else if !port.paused.swap(true, Ordering::AcqRel) {
+            let paused = port.paused.clone();
+            let waker = waker.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(RECEIVE_ERROR_PAUSE).await;
+                paused.store(false, Ordering::Release);
                 waker.wake();
             });
         }
-        Poll::Pending
     }
 
-    /// A read came back with datagrams.
-    fn received(&self) {
-        if self.receive_errors.load(Ordering::Relaxed) != 0 {
-            self.receive_errors.store(0, Ordering::Relaxed);
+    /// A read of socket `index` came back with datagrams.
+    fn received(&self, index: usize) {
+        let errors = &self.ports[index].errors;
+        if errors.load(Ordering::Relaxed) != 0 {
+            errors.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -719,15 +739,22 @@ impl AsyncUdpSocket for BudSocket {
     ) -> Poll<io::Result<usize>> {
         let Some(ready_ports) = &self.ready else {
             loop {
+                if self.ports[0].paused.load(Ordering::Acquire) {
+                    // The task that ends the pause wakes the driver.
+                    return Poll::Pending;
+                }
                 ready!(self.ports[0].io.poll_recv_ready(cx))?;
                 match self.recv_from(0, bufs, meta) {
-                    Ok(count) => {
-                        self.received();
+                    Ok((count, _)) => {
+                        self.received(0);
                         return Poll::Ready(Ok(count));
                     }
                     // The readiness was stale and is cleared now: ask again.
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => return self.receive_failed(cx),
+                    Err(_) => {
+                        self.receive_failed(0, cx.waker());
+                        return Poll::Pending;
+                    }
                 }
             }
         };
@@ -744,8 +771,16 @@ impl AsyncUdpSocket for BudSocket {
                 *driver = Some(cx.waker().clone());
             }
         }
+        // Sockets whose read failed in this call. They are asked for again when the
+        // call is left, not queued at once: the loop below would meet them again.
+        let mut failed = Vec::new();
+        let mut read = None;
         while let Some(index) = ready_ports.pop() {
             let port = &self.ports[index];
+            if port.paused.load(Ordering::Acquire) {
+                // The task that ends the pause queues the socket.
+                continue;
+            }
             match port
                 .io
                 .poll_recv_ready(&mut Context::from_waker(&port.waker))
@@ -758,24 +793,35 @@ impl AsyncUdpSocket for BudSocket {
             // Either there is more to read or the readiness was stale and has to be
             // asked for again: both need another visit. Staying with a socket until it
             // is empty keeps what queued up on the port a client just left ahead of
-            // what it already sent to the next one. A socket that gave nothing, or
-            // an error, waits behind the others for its visit.
+            // what it already sent to the next one. A socket that gave nothing waits
+            // behind the others for its visit, and one whose read failed does not
+            // keep the others from theirs.
             match self.recv_from(index, bufs, meta) {
-                Ok(count) => {
-                    self.received();
-                    ready_ports.stay(index);
-                    return Poll::Ready(Ok(count));
+                Ok((count, emptied)) => {
+                    self.received(index);
+                    if emptied {
+                        // Nothing is left there: the others come first.
+                        ready_ports.push_back(index);
+                    } else {
+                        ready_ports.stay(index);
+                    }
+                    read = Some(count);
+                    break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     ready_ports.push_back(index);
                 }
-                Err(_) => {
-                    ready_ports.push_back(index);
-                    return self.receive_failed(cx);
-                }
+                Err(_) => failed.push(index),
             }
         }
-        Poll::Pending
+        for index in failed {
+            // The socket's waker queues it and wakes the driver.
+            self.receive_failed(index, &self.ports[index].waker);
+        }
+        match read {
+            Some(count) => Poll::Ready(Ok(count)),
+            None => Poll::Pending,
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

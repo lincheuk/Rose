@@ -341,6 +341,84 @@ fn the_allowance_for_held_acknowledgements() {
     assert!(path.controller.largest_batch.get() <= (2 * PACKET) as f64);
 }
 
+/// ProbeRTT leaves room for the packets the peer waits for before it acknowledges,
+/// and loss does not take that room away: with less, every acknowledgement of those
+/// 200 ms would come with the peer's timer.
+#[test]
+fn the_window_of_probe_rtt_has_room_for_one_acknowledgement() {
+    let mut bbr = Bbr::new(Instant::now(), MTU);
+    bbr.bandwidth.reset(0, 1_000_000.0);
+    bbr.min_rtt = Some(Duration::from_millis(30));
+    bbr.mode = Mode::ProbeRtt;
+    // A peer that acknowledges every second packet: four packets, as ever.
+    for packets in [0, 1, 2] {
+        bbr.largest_batch.reset(0, (packets * PACKET) as f64);
+        assert_eq!(bbr.window(), 4 * PACKET, "{packets} packets");
+    }
+    // One that acknowledges every eleventh.
+    bbr.largest_batch.reset(0, (11 * PACKET) as f64);
+    assert_eq!(bbr.window(), 13 * PACKET);
+    bbr.slack_share = MIN_SLACK_SHARE;
+    assert_eq!(bbr.window(), 13 * PACKET);
+    // Bounded like the allowance itself.
+    bbr.largest_batch.reset(0, 1e9);
+    assert_eq!(bbr.window(), 4 * PACKET + 25_000);
+}
+
+/// Whether the queue is gone is asked when an acknowledgement has just arrived: the
+/// peer holds nothing then, and what it held before is not part of the answer.
+#[test]
+fn held_acknowledgements_do_not_count_as_drained() {
+    let now = Instant::now();
+    let mut bbr = Bbr::new(now, MTU);
+    bbr.bandwidth.reset(0, 1_000_000.0);
+    bbr.min_rtt = Some(Duration::from_millis(30));
+    bbr.largest_batch.reset(0, (11 * PACKET) as f64);
+    bbr.filled = true;
+    let flight = bbr.flight(1.0).unwrap();
+    assert_eq!(bbr.target(1.0).unwrap(), flight + 9 * PACKET);
+
+    bbr.mode = Mode::Drain;
+    bbr.advance(now, flight + PACKET, false);
+    assert_eq!(bbr.mode, Mode::Drain);
+    bbr.advance(now, flight, false);
+    assert_eq!(bbr.mode, Mode::ProbeBw);
+
+    // The phase that gives the queue back ends early only when it is gone.
+    bbr.cycle_index = 1;
+    bbr.cycle_stamp = now;
+    bbr.advance(now, flight + PACKET, false);
+    assert_eq!(bbr.cycle_index, 1);
+    bbr.advance(now, flight, false);
+    assert_eq!(bbr.cycle_index, 2);
+}
+
+/// With one acknowledgement per eleven packets ProbeRTT still measures the path: its
+/// samples must not be the round trip plus the time the peer's timer runs.
+#[test]
+fn probe_rtt_measures_the_path_with_few_acknowledgements() {
+    for (rate, round_trip) in [(2_500_000, 30), (12_500_000, 30), (2_500_000, 100)] {
+        let round_trip = Duration::from_millis(round_trip);
+        let mut path = Path::new(rate, round_trip, Duration::from_millis(100));
+        path.ack_every = 11;
+        // Past two expiries of the minimum, which is good for ten seconds.
+        path.run(Duration::from_secs(24));
+        let min_rtt = path.controller.min_rtt().unwrap();
+        assert!(
+            min_rtt < round_trip + ACK_DELAY / 2,
+            "{rate} B/s over {round_trip:?}: min_rtt {min_rtt:?}"
+        );
+        path.reset_counters();
+        path.run(Duration::from_secs(5));
+        let goodput = path.goodput(Duration::from_secs(5));
+        assert!(
+            goodput > 0.85 * rate as f64,
+            "{rate} B/s over {round_trip:?}: goodput {goodput}"
+        );
+        assert!(path.loss() < 0.02, "loss {:.3}", path.loss());
+    }
+}
+
 #[test]
 fn an_idle_period_is_not_part_of_a_delivery_interval() {
     let rate = 2_500_000;

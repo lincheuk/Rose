@@ -58,11 +58,20 @@
 //!   the preceding flight was sent. Samples taken while the application had nothing to
 //!   send only count when they raise the estimate.
 //! * **`min_rtt`** is the smallest round-trip sample of the last ten seconds. When it
-//!   was not refreshed for that long the window drops to four packets for 200 ms
-//!   (ProbeRTT) so that a standing queue drains and the true value shows.
+//!   was not refreshed for that long the window drops for 200 ms (ProbeRTT) so that a
+//!   standing queue drains and the true value shows: to four packets, plus what the
+//!   peer holds back before it acknowledges (`held` without the share). The addition
+//!   is what keeps the samples of those 200 ms true. A sample is the time from the
+//!   sending of a packet to its acknowledgement, and a peer that acknowledges every
+//!   eleventh packet answers four packets only when its timer runs out, 25 ms later:
+//!   ProbeRTT would measure the timer. With room for one acknowledgement's worth of
+//!   packets on top of the four, the peer goes on acknowledging by count, at once.
 //! * **Startup** runs with a gain of 2, which doubles the rate every round trip, until
 //!   the bandwidth grew by less than 25 % over three round trips. **Drain** then waits
-//!   until no more than one bandwidth-delay product is in flight.
+//!   until no more than one bandwidth-delay product and the allowance are in flight
+//!   when an acknowledgement arrives. `held` is not part of that, here and where
+//!   ProbeBW asks whether its queue is gone: the peer has just acknowledged and
+//!   holds nothing.
 //! * **ProbeBW** cycles the gain through `1.25, 0.75, 1, 1, 1, 1, 1, 1`, one phase per
 //!   `min_rtt`: one phase probes for more bandwidth, the next gives the queue it built
 //!   back.
@@ -307,9 +316,17 @@ impl Bbr {
         }
     }
 
-    /// `gain` bandwidth-delay products plus the in-flight allowance, or `None` before
-    /// the first samples.
+    /// The window: `gain` bandwidth-delay products, the in-flight allowance and what
+    /// the peer holds back; `None` before the first samples.
     fn target(&self, gain: f64) -> Option<u64> {
+        let flight = self.flight(gain)?;
+        Some(flight.saturating_add(self.held(self.bandwidth.get())))
+    }
+
+    /// `gain` bandwidth-delay products plus the in-flight allowance: what is in
+    /// flight at most when an acknowledgement has just arrived and the peer holds
+    /// nothing. `None` before the first samples.
+    fn flight(&self, gain: f64) -> Option<u64> {
         let bandwidth = self.bandwidth.get();
         let min_rtt = self.min_rtt?;
         if bandwidth <= 0.0 {
@@ -317,20 +334,27 @@ impl Bbr {
         }
         let slack = SLACK.max(min_rtt / SLACK_DIVISOR).as_secs_f64() * self.slack_share;
         let bytes = bandwidth * (gain * min_rtt.as_secs_f64() + slack);
-        Some(
-            (bytes as u64)
-                .saturating_add(SLACK_PACKETS * self.mtu)
-                .saturating_add(self.held(bandwidth)),
-        )
+        Some((bytes as u64).saturating_add(SLACK_PACKETS * self.mtu))
     }
 
     /// What the peer may have received without acknowledging it yet, going by the
     /// acknowledgements of the last round trips. See the module documentation.
     fn held(&self, bandwidth: f64) -> u64 {
+        (self.unacknowledged(bandwidth) as f64 * self.slack_share) as u64
+    }
+
+    /// [`Bbr::held`] before loss has its say.
+    fn unacknowledged(&self, bandwidth: f64) -> u64 {
         let beyond =
             (self.largest_batch.get() as u64).saturating_sub(UNASKED_ACK_PACKETS * self.mtu);
-        let held = (beyond as f64).min(bandwidth * MAX_HELD_TIME.as_secs_f64());
-        (held * self.slack_share) as u64
+        (beyond as f64).min(bandwidth * MAX_HELD_TIME.as_secs_f64()) as u64
+    }
+
+    /// The window of ProbeRTT: the smallest one, with room for the packets the peer
+    /// waits for before it acknowledges. See the module documentation.
+    fn probe_rtt_window(&self) -> u64 {
+        self.min_window()
+            .saturating_add(self.unacknowledged(self.bandwidth.get()))
     }
 
     fn sent(&mut self, now: Instant) {
@@ -492,7 +516,7 @@ impl Bbr {
         match self.mode {
             Mode::Startup => {}
             Mode::Drain => {
-                if self.target(1.0).is_none_or(|target| in_flight <= target) {
+                if self.flight(1.0).is_none_or(|flight| in_flight <= flight) {
                     self.enter_probe_bw(now);
                 }
             }
@@ -502,7 +526,7 @@ impl Bbr {
                 let gain = PROBE_GAINS[self.cycle_index];
                 // The draining phase may end early, as soon as the queue is gone.
                 let drained =
-                    gain < 1.0 && self.target(1.0).is_some_and(|target| in_flight <= target);
+                    gain < 1.0 && self.flight(1.0).is_some_and(|flight| in_flight <= flight);
                 if elapsed > phase || drained {
                     self.cycle_index = (self.cycle_index + 1) % PROBE_GAINS.len();
                     self.cycle_stamp = now;
@@ -510,7 +534,7 @@ impl Bbr {
             }
             Mode::ProbeRtt => match self.probe_rtt_done {
                 None => {
-                    if in_flight <= self.min_window() + self.mtu {
+                    if in_flight <= self.probe_rtt_window() + self.mtu {
                         self.probe_rtt_done = Some(now + PROBE_RTT_TIME);
                         self.min_rtt_stamp = now;
                     }
@@ -576,7 +600,7 @@ impl Controller for Bbr {
 
     fn window(&self) -> u64 {
         if self.mode == Mode::ProbeRtt {
-            return self.min_window();
+            return self.probe_rtt_window();
         }
         match self.target(self.gain()) {
             // Until the path was measured: the initial window.
