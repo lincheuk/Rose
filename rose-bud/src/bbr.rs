@@ -85,16 +85,29 @@
 //!   less than the peer acknowledges at once the two aims cannot both be had, and
 //!   up to sixteen packets of room win: a short queue is measured rather than the
 //!   peer's timer. On a line too slow for eleven packets in 25 ms the peer
-//!   acknowledges by its timer whatever the window is. Only round-trip samples
-//!   without the peer's delay would help there, and quinn does not pass them on.
+//!   acknowledges by its timer whatever the window is, and so it does on a path
+//!   with a round trip of about 470 ms and more: quinn's pacer sends ten packets
+//!   at once and the eleventh `round trip / (1.25 * 15)` later, which is then more
+//!   than the 25 ms of the timer. Only round-trip samples without the peer's
+//!   delay would help in these cases, and quinn does not pass them on.
 //!
 //!   What is delivered during ProbeRTT says how large the window was, not what the
-//!   path carries. The bandwidth estimate therefore only takes samples that raise
-//!   it, neither it nor the largest acknowledgement ages, and when ProbeRTT ends
-//!   both count as measured then. Otherwise 200 ms on a path with a round trip of
-//!   a few milliseconds are more than the ten round trips the estimate remembers,
-//!   and the connection would leave ProbeRTT with the rate of a few packets per
-//!   round trip and climb back by a quarter per cycle.
+//!   path carries. The bandwidth estimate and the largest acknowledgement
+//!   therefore only take samples that raise them, and the count of round trips
+//!   that their samples age by stands still: afterwards every sample has as many
+//!   round trips left as it had before. Otherwise 200 ms on a path with a round
+//!   trip of a few milliseconds are more than the ten round trips the estimate
+//!   remembers, and the connection would leave ProbeRTT with the rate of a few
+//!   packets per round trip and climb back by a quarter per cycle. For the same
+//!   reason the round trips of a ProbeRTT that interrupts Startup do not count
+//!   as round trips in which the bandwidth failed to grow.
+//!
+//!   There is no ProbeRTT when the minimum is found expired by the first
+//!   acknowledgement after nothing was in flight. Nothing of this connection is
+//!   queued then, so the sample that replaces the minimum is as good as any that
+//!   ProbeRTT would take, and ProbeRTT would hold back for 200 ms exactly the
+//!   data that the pause ended with: on a proxy, every page that is loaded more
+//!   than ten seconds after the last one.
 //! * **Startup** runs with a gain of 2, which doubles the rate every round trip, until
 //!   the bandwidth grew by less than 25 % over three round trips. **Drain** then waits
 //!   until no more than one bandwidth-delay product and the allowance are in flight
@@ -256,6 +269,8 @@ pub struct Bbr {
     flights: VecDeque<Flight>,
     /// Nothing was in flight after the last batch of acknowledgements.
     idle: bool,
+    /// Sending began again after that, and no acknowledgement came since.
+    restarted: bool,
     app_limited: bool,
     /// The newest flight acknowledged in the current batch of acknowledgements.
     sample: Option<Flight>,
@@ -303,6 +318,7 @@ impl Bbr {
             first_sent: now,
             flights: VecDeque::new(),
             idle: true,
+            restarted: false,
             app_limited: false,
             sample: None,
             batch_rtt: None,
@@ -415,14 +431,10 @@ impl Bbr {
         batch.min(bound) as u64
     }
 
-    /// Ends ProbeRTT. Its round trips said nothing about the path's rate, so what
-    /// was known before is as fresh as it gets.
+    /// Ends ProbeRTT.
     fn leave_probe_rtt(&mut self, now: Instant) {
         self.min_rtt_stamp = now;
         self.probe_rtt_done = None;
-        self.bandwidth.reset(self.round, self.bandwidth.get());
-        self.largest_batch
-            .reset(self.round, self.largest_batch.get());
         // Back to the search for the bandwidth only if it did not end in the
         // meantime: nothing would end it a second time.
         if self.filled {
@@ -437,6 +449,7 @@ impl Bbr {
             // Restart after idle: the time nothing was in flight is not part of any
             // delivery interval.
             self.idle = false;
+            self.restarted = true;
             self.first_sent = now;
             self.delivered_time = now;
         }
@@ -492,6 +505,7 @@ impl Bbr {
         self.idle = in_flight == 0;
         if let Some(rtt) = self.batch_rtt.take() {
             self.update_min_rtt(now, rtt);
+            self.restarted = false;
         }
         let batch = std::mem::take(&mut self.batch_acked) as f64;
         // In ProbeRTT only what is larger than anything before: its acknowledgements
@@ -534,18 +548,22 @@ impl Bbr {
             self.min_rtt = Some(rtt);
             self.min_rtt_stamp = now;
         }
-        if expired && self.mode != Mode::ProbeRtt {
+        // Not after a pause: nothing was queued when this sample was sent, so it is
+        // what ProbeRTT would measure. See the module documentation.
+        if expired && self.mode != Mode::ProbeRtt && !self.restarted {
             self.mode = Mode::ProbeRtt;
             self.probe_rtt_done = None;
         }
     }
 
     fn end_round(&mut self) {
-        self.round += 1;
         self.next_round_delivered = self.delivered;
-        // The round trips of ProbeRTT do not age what was measured before them.
+        // The round trips of ProbeRTT say nothing about the path's rate. They do
+        // not age what was measured before them: `round` only dates the samples of
+        // the two maxima, and stands still.
         let probing = self.mode == Mode::ProbeRtt;
         if !probing {
+            self.round += 1;
             self.bandwidth.expire(self.round);
             self.largest_batch.expire(self.round);
         }
@@ -572,7 +590,8 @@ impl Bbr {
         }
         (self.round_acked, self.round_lost, self.round_rate) = (0, 0, 0.0);
 
-        if !self.filled && !self.app_limited {
+        // Nor are they round trips in which the bandwidth could have grown.
+        if !self.filled && !self.app_limited && !probing {
             let bandwidth = self.bandwidth.get();
             if bandwidth >= self.full_bandwidth * FULL_BANDWIDTH_GROWTH {
                 self.full_bandwidth = bandwidth;
@@ -600,7 +619,13 @@ impl Bbr {
         match self.mode {
             Mode::Startup => {}
             Mode::Drain => {
-                if self.flight(1.0).is_none_or(|flight| in_flight <= flight) {
+                // The mark is the window of Drain, its lower bound included: below
+                // that the sender is not held back, and small packets can keep more
+                // than `flight` in flight for good.
+                if self
+                    .flight(1.0)
+                    .is_none_or(|flight| in_flight <= flight.max(self.min_window()))
+                {
                     self.enter_probe_bw(now);
                 }
             }

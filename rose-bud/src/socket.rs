@@ -135,10 +135,10 @@ impl Pause {
     fn start(self: &Arc<Self>, waker: &Waker) {
         {
             let mut slot = self.waker.lock().unwrap();
+            *slot = Some(waker.clone());
             if self.set.swap(true, Ordering::AcqRel) {
                 return;
             }
-            *slot = Some(waker.clone());
         }
         let pause = self.clone();
         tokio::spawn(async move {

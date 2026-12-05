@@ -429,12 +429,16 @@ fn probe_rtt_keeps_what_was_measured_before_it() {
     assert_eq!(bbr.largest_batch.get(), (11 * PACKET) as f64);
     bbr.advance(now, 0, true);
     assert_eq!(bbr.mode, Mode::ProbeBw);
-    // Nine round trips later both still count.
+    // Nine round trips later both still count, and one more ends them: they have
+    // the ten round trips they had before ProbeRTT, not ten new ones.
     for _ in 0..9 {
         bbr.end_round();
     }
     assert_eq!(bbr.bandwidth(), 1_000_000);
     assert_eq!(bbr.largest_batch.get(), (11 * PACKET) as f64);
+    bbr.end_round();
+    assert_eq!(bbr.bandwidth(), 400_000);
+    assert_eq!(bbr.largest_batch.get(), (2 * PACKET) as f64);
 
     // The same on a path: 100 Mbit/s, a round trip that grows from 4 to 8 ms so that
     // the old minimum is out of reach and ProbeRTT has to come.
@@ -590,6 +594,9 @@ fn probe_rtt_from_startup(lossy_round: bool) -> Mode {
     let mut bbr = Bbr::new(start, MTU);
     assert_eq!(bbr.mode, Mode::Startup);
     bbr.update_min_rtt(start, Duration::from_millis(50));
+    // The search has found something, and expects a quarter more.
+    bbr.bandwidth.reset(0, 500_000.0);
+    bbr.full_bandwidth = 500_000.0;
     // The minimum expires while the search for the bandwidth is still on.
     let now = start + MIN_RTT_WINDOW;
     bbr.update_min_rtt(now, Duration::from_millis(50));
@@ -602,11 +609,52 @@ fn probe_rtt_from_startup(lossy_round: bool) -> Mode {
     }
     bbr.end_round();
     assert_eq!(bbr.filled, lossy_round);
+    // Round trips in which the bandwidth does not grow, because the window of
+    // ProbeRTT does not let it: they do not end the search, however many they are.
+    for _ in 0..2 * FULL_BANDWIDTH_ROUNDS {
+        bbr.end_round();
+    }
+    assert_eq!(bbr.filled, lossy_round);
+    assert_eq!(bbr.bandwidth(), 500_000);
     assert_eq!(bbr.mode, Mode::ProbeRtt, "ProbeRTT ends by its own rule");
     bbr.advance(now, 0, false);
     let done = bbr.probe_rtt_done.expect("the window is at its minimum");
     bbr.advance(done, 0, true);
     bbr.mode
+}
+
+/// After a pause the first acknowledgement measures a path on which nothing of this
+/// connection is queued. ProbeRTT has nothing to add to that, and would hold back
+/// the data the pause ended with.
+#[test]
+fn no_probe_rtt_for_the_first_acknowledgement_after_a_pause() {
+    let start = Instant::now();
+    let mut bbr = Bbr::new(start, MTU);
+    let rtt = Duration::from_millis(50);
+    bbr.sent(start);
+    bbr.acked(start + rtt, start, PACKET, false);
+    bbr.end_acks(start + rtt, 0);
+    assert_eq!(bbr.min_rtt(), Some(rtt));
+
+    // Nothing in flight for longer than the minimum is good for, then data again.
+    let again = start + rtt + MIN_RTT_WINDOW + Duration::from_secs(1);
+    let longer = Duration::from_millis(60);
+    bbr.sent(again);
+    bbr.acked(again + longer, again, PACKET, false);
+    bbr.end_acks(again + longer, PACKET);
+    assert_ne!(bbr.mode, Mode::ProbeRtt);
+    assert_eq!(
+        bbr.min_rtt(),
+        Some(longer),
+        "the expired minimum is replaced"
+    );
+
+    // The connection keeps sending: ten seconds later the minimum is measured.
+    let later = again + longer + MIN_RTT_WINDOW;
+    bbr.sent(later - longer);
+    bbr.acked(later, later - longer, PACKET, false);
+    bbr.end_acks(later, PACKET);
+    assert_eq!(bbr.mode, Mode::ProbeRtt);
 }
 
 #[test]
