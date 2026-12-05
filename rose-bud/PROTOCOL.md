@@ -1279,11 +1279,20 @@ held      = min(largest acknowledgement - 2 packets, bandwidth * 25 ms) * share
 ```
 
 `bandwidth` is the largest delivery rate sample of the last 10 round trips, `min_rtt`
-the smallest round-trip sample of the last 10 seconds (re-measured for 200 ms when it
-was not refreshed for that long, with a window of 4 packets plus `held` without its
-share: a peer that acknowledges many packets at once would answer 4 packets only
-when its timer runs out, and the timer would be measured with the path). `gain` is 2 until the
-bandwidth stops growing by 25 % over three round trips, and then cycles through
+the smallest round-trip sample of the last 10 seconds. When `min_rtt` was not
+refreshed for that long it is measured again: the window is 4 packets until an
+acknowledgement leaves no more than 4 packets in flight, and then, for 200 ms,
+4 packets plus `largest acknowledgement` (when that is more than 2 packets; at most
+`bandwidth * 25 ms`, and at most half of `bandwidth * min_rtt` where that is more
+than 16 packets). A peer that acknowledges many packets at once would answer 4
+packets only when its timer runs out, and the timer would be measured with the
+path; with room for one whole acknowledgement beside the packets that are left, one
+group of packets that is answered at once keeps going around. The round trips of
+this measurement do not count for `bandwidth` or for `largest acknowledgement`:
+they say how large the window was, not what the path carries. `gain` is 2 until the
+bandwidth stops growing by 25 % over three round trips; the window then is one
+`bandwidth * (min_rtt + allowance) + 3 packets`, without `held`, until no more than
+that is in flight, and after that `gain` cycles through
 `1.25, 0.75, 1, 1, 1, 1, 1, 1`, one step per `min_rtt`. Loss does not lower the
 window, with one exception: a round trip that loses more than a fifth of its bytes
 halves `share` and replaces the bandwidth estimate by what was delivered in that

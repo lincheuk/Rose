@@ -35,6 +35,11 @@ struct Path {
     sent: u64,
     lost: u64,
     delivered: u64,
+    /// For every second part of a ProbeRTT so far, the smallest round-trip sample the
+    /// controller was given in it.
+    probes: Vec<Duration>,
+    /// The last acknowledgement came in such a part.
+    probing: bool,
 }
 
 impl Path {
@@ -59,6 +64,8 @@ impl Path {
             sent: 0,
             lost: 0,
             delivered: 0,
+            probes: Vec::new(),
+            probing: false,
         }
     }
 
@@ -87,7 +94,19 @@ impl Path {
         let due = self.unacknowledged.len() >= self.ack_every
             || now - self.unacknowledged_since >= ACK_DELAY;
         if due && !self.unacknowledged.is_empty() {
-            for sent in std::mem::take(&mut self.unacknowledged) {
+            let batch = std::mem::take(&mut self.unacknowledged);
+            // The sample this acknowledgement gives: that of its newest packet.
+            let measuring =
+                self.controller.mode == Mode::ProbeRtt && self.controller.probe_rtt_done.is_some();
+            if let (true, Some(newest)) = (measuring, batch.iter().max()) {
+                let sample = now - *newest;
+                match self.probes.last_mut() {
+                    Some(lowest) if self.probing => *lowest = sample.min(*lowest),
+                    _ => self.probes.push(sample),
+                }
+            }
+            self.probing = measuring;
+            for sent in batch {
                 self.in_flight -= PACKET;
                 self.controller.acked(now, sent, PACKET, false);
                 self.delivered += PACKET;
@@ -341,28 +360,99 @@ fn the_allowance_for_held_acknowledgements() {
     assert!(path.controller.largest_batch.get() <= (2 * PACKET) as f64);
 }
 
-/// ProbeRTT leaves room for the packets the peer waits for before it acknowledges,
-/// and loss does not take that room away: with less, every acknowledgement of those
-/// 200 ms would come with the peer's timer.
+/// ProbeRTT first lets what was in flight drain with four packets, then leaves room
+/// for the packets the peer waits for before it acknowledges, beside those four. Loss
+/// does not take that room away: with less, every acknowledgement of those 200 ms
+/// would come with the peer's timer.
 #[test]
 fn the_window_of_probe_rtt_has_room_for_one_acknowledgement() {
-    let mut bbr = Bbr::new(Instant::now(), MTU);
+    let now = Instant::now();
+    let mut bbr = Bbr::new(now, MTU);
     bbr.bandwidth.reset(0, 1_000_000.0);
     bbr.min_rtt = Some(Duration::from_millis(30));
     bbr.mode = Mode::ProbeRtt;
-    // A peer that acknowledges every second packet: four packets, as ever.
+    bbr.largest_batch.reset(0, (11 * PACKET) as f64);
+    // The first part: four packets whatever the peer does, until no more than that
+    // is left in flight.
+    assert_eq!(bbr.window(), 4 * PACKET);
+    bbr.advance(now, 5 * PACKET, false);
+    assert_eq!(bbr.probe_rtt_done, None);
+    bbr.advance(now, 4 * PACKET, false);
+    assert_eq!(bbr.probe_rtt_done, Some(now + PROBE_RTT_TIME));
+    // The second part: eleven packets fit beside the four that may be left.
+    assert_eq!(bbr.window(), 15 * PACKET);
+    bbr.slack_share = MIN_SLACK_SHARE;
+    assert_eq!(bbr.window(), 15 * PACKET);
+    // A peer that acknowledges every second packet needs no room: four packets, as
+    // ever.
     for packets in [0, 1, 2] {
         bbr.largest_batch.reset(0, (packets * PACKET) as f64);
         assert_eq!(bbr.window(), 4 * PACKET, "{packets} packets");
     }
-    // One that acknowledges every eleventh.
-    bbr.largest_batch.reset(0, (11 * PACKET) as f64);
-    assert_eq!(bbr.window(), 13 * PACKET);
-    bbr.slack_share = MIN_SLACK_SHARE;
-    assert_eq!(bbr.window(), 13 * PACKET);
-    // Bounded like the allowance itself.
+    bbr.largest_batch.reset(0, (3 * PACKET) as f64);
+    assert_eq!(bbr.window(), 7 * PACKET);
+
+    // One acknowledgement for everything that arrived during a stall of the way back
+    // does not open the window by all of it. Where the path holds little: sixteen
+    // packets (half of what this one holds is 15 000 bytes).
     bbr.largest_batch.reset(0, 1e9);
+    assert_eq!(bbr.window(), 20 * PACKET);
+    // Where it holds a lot: 25 ms at the estimated bandwidth, as `held`.
+    bbr.min_rtt = Some(Duration::from_millis(200));
     assert_eq!(bbr.window(), 4 * PACKET + 25_000);
+    // In between: half of what the path holds, so that the queue still drains.
+    bbr.bandwidth.reset(0, 10_000_000.0);
+    bbr.min_rtt = Some(Duration::from_micros(31_250));
+    assert_eq!(bbr.window(), 4 * PACKET + 156_250);
+}
+
+/// What is delivered during ProbeRTT is what its window lets through. On a path with
+/// a short round trip the 200 ms are many more than the ten round trips the bandwidth
+/// estimate remembers: it must not age, and must not be taken for old afterwards.
+#[test]
+fn probe_rtt_keeps_what_was_measured_before_it() {
+    let now = Instant::now();
+    let mut bbr = Bbr::new(now, MTU);
+    bbr.filled = true;
+    bbr.min_rtt = Some(Duration::from_millis(4));
+    bbr.bandwidth.update(0, 1_000_000.0);
+    // A later and lower sample: what the estimate would fall back to.
+    bbr.bandwidth.update(1, 400_000.0);
+    bbr.largest_batch.update(0, (11 * PACKET) as f64);
+    bbr.largest_batch.update(1, (2 * PACKET) as f64);
+    bbr.mode = Mode::ProbeRtt;
+    bbr.probe_rtt_done = Some(now);
+    for _ in 0..50 {
+        bbr.end_round();
+    }
+    assert_eq!(bbr.bandwidth(), 1_000_000);
+    assert_eq!(bbr.largest_batch.get(), (11 * PACKET) as f64);
+    bbr.advance(now, 0, true);
+    assert_eq!(bbr.mode, Mode::ProbeBw);
+    // Nine round trips later both still count.
+    for _ in 0..9 {
+        bbr.end_round();
+    }
+    assert_eq!(bbr.bandwidth(), 1_000_000);
+    assert_eq!(bbr.largest_batch.get(), (11 * PACKET) as f64);
+
+    // The same on a path: 100 Mbit/s, a round trip that grows from 4 to 8 ms so that
+    // the old minimum is out of reach and ProbeRTT has to come.
+    let rate = 12_500_000;
+    let mut path = Path::new(rate, Duration::from_millis(4), Duration::from_millis(100));
+    path.run(Duration::from_secs(3));
+    path.delay = Duration::from_millis(8);
+    let (mut probed, mut lowest) = (false, u64::MAX);
+    for _ in 0..12_000 {
+        path.step();
+        probed |= path.controller.mode == Mode::ProbeRtt;
+        lowest = lowest.min(path.controller.bandwidth());
+    }
+    assert!(probed, "no ProbeRTT in twelve seconds");
+    assert!(
+        lowest as f64 > 0.7 * rate as f64,
+        "the bandwidth estimate fell to {lowest}"
+    );
 }
 
 /// Whether the queue is gone is asked when an acknowledgement has just arrived: the
@@ -378,7 +468,11 @@ fn held_acknowledgements_do_not_count_as_drained() {
     let flight = bbr.flight(1.0).unwrap();
     assert_eq!(bbr.target(1.0).unwrap(), flight + 9 * PACKET);
 
+    // The window of Drain is the mark at which it ends: a window with what the peer
+    // holds in it would be filled above the mark, and an acknowledgement smaller
+    // than the largest of the last round trips would not bring it down to it.
     bbr.mode = Mode::Drain;
+    assert_eq!(bbr.window(), flight);
     bbr.advance(now, flight + PACKET, false);
     assert_eq!(bbr.mode, Mode::Drain);
     bbr.advance(now, flight, false);
@@ -394,7 +488,9 @@ fn held_acknowledgements_do_not_count_as_drained() {
 }
 
 /// With one acknowledgement per eleven packets ProbeRTT still measures the path: its
-/// samples must not be the round trip plus the time the peer's timer runs.
+/// samples must not be the round trip plus the time the peer's timer runs. What is
+/// looked at is what ProbeRTT itself was given, every time it ran: the minimum at
+/// some later time can also come from ProbeBW, which drains its queue once per cycle.
 #[test]
 fn probe_rtt_measures_the_path_with_few_acknowledgements() {
     for (rate, round_trip) in [(2_500_000, 30), (12_500_000, 30), (2_500_000, 100)] {
@@ -403,6 +499,16 @@ fn probe_rtt_measures_the_path_with_few_acknowledgements() {
         path.ack_every = 11;
         // Past two expiries of the minimum, which is good for ten seconds.
         path.run(Duration::from_secs(24));
+        assert!(
+            !path.probes.is_empty(),
+            "{rate} B/s over {round_trip:?}: no ProbeRTT"
+        );
+        for lowest in &path.probes {
+            assert!(
+                *lowest < round_trip + ACK_DELAY / 2,
+                "{rate} B/s over {round_trip:?}: ProbeRTT measured {lowest:?} at best"
+            );
+        }
         let min_rtt = path.controller.min_rtt().unwrap();
         assert!(
             min_rtt < round_trip + ACK_DELAY / 2,
@@ -461,6 +567,8 @@ fn the_round_trip_time_is_probed_again_after_ten_seconds() {
         path.step();
         lowest = lowest.min(path.controller.window());
     }
+    // In its first part, whatever the acknowledgements covered: this path delivers
+    // up to three packets in one step, which the second part leaves room for.
     assert_eq!(
         lowest,
         4 * PACKET,

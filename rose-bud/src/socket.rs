@@ -65,20 +65,94 @@ struct Port {
     waker: Waker,
     /// Reads of this socket that failed in a row.
     errors: AtomicU32,
-    /// Set while the socket waits out [`RECEIVE_ERROR_PAUSE`]: it is not read, and
-    /// the task that ends the pause is the one thing that will ask for it again.
-    paused: Arc<AtomicBool>,
 }
 
 /// Which sockets may have something to read. Only built for more than one socket.
 struct Ready {
-    queue: Mutex<VecDeque<usize>>,
-    queued: Vec<AtomicBool>,
+    state: Mutex<ReadyState>,
     /// The endpoint driver's waker.
     driver: Mutex<Option<Waker>>,
     /// The socket read last and the number of batches read from it in a row.
     last: AtomicUsize,
     streak: AtomicU32,
+}
+
+/// The queue and what decides whether a socket goes into it, behind one lock. As
+/// separate atomic flags they lost sockets: the reader took a socket out and then
+/// looked whether it paused, the end of a pause cleared that and then looked whether
+/// the socket was queued, and each could see the other's old value. The socket was
+/// then neither queued nor paused nor waited for, and never read again.
+struct ReadyState {
+    queue: VecDeque<usize>,
+    /// Whether a socket is in `queue`.
+    queued: Vec<bool>,
+    /// Whether a socket waits out [`RECEIVE_ERROR_PAUSE`]. It is not handed out for
+    /// reading then, and the end of the pause queues it.
+    paused: Vec<bool>,
+}
+
+impl ReadyState {
+    fn push(&mut self, index: usize, front: bool) {
+        if std::mem::replace(&mut self.queued[index], true) {
+            return;
+        }
+        if front {
+            self.queue.push_front(index);
+        } else {
+            self.queue.push_back(index);
+        }
+    }
+}
+
+/// The pause of the one socket of a set without a queue.
+#[derive(Default)]
+struct Pause {
+    /// Only changed with `waker` locked.
+    set: AtomicBool,
+    /// Who is told when the pause ends: the task that asked last.
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Pause {
+    /// Whether the socket pauses. `waker` is then woken when it no longer does.
+    fn holds(&self, waker: &Waker) -> bool {
+        if !self.set.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut slot = self.waker.lock().unwrap();
+        // Looked at again under the lock: the pause either still holds, and its end
+        // finds this waker, or it is over.
+        if !self.set.load(Ordering::Acquire) {
+            return false;
+        }
+        if !slot.as_ref().is_some_and(|old| old.will_wake(waker)) {
+            *slot = Some(waker.clone());
+        }
+        true
+    }
+
+    /// Starts a pause that ends by itself after [`RECEIVE_ERROR_PAUSE`].
+    fn start(self: &Arc<Self>, waker: &Waker) {
+        {
+            let mut slot = self.waker.lock().unwrap();
+            if self.set.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            *slot = Some(waker.clone());
+        }
+        let pause = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(RECEIVE_ERROR_PAUSE).await;
+            let waker = {
+                let mut slot = pause.waker.lock().unwrap();
+                pause.set.store(false, Ordering::Release);
+                slot.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+    }
 }
 
 /// Batches read from one socket before the others get their turn.
@@ -99,22 +173,62 @@ const RECEIVE_ERROR_STREAK: u32 = 8;
 const RECEIVE_ERROR_PAUSE: Duration = Duration::from_millis(20);
 
 impl Ready {
-    fn push_back(&self, index: usize) {
-        if !self.queued[index].swap(true, Ordering::AcqRel) {
-            self.queue.lock().unwrap().push_back(index);
+    fn new(sockets: usize) -> Self {
+        Self {
+            state: Mutex::new(ReadyState {
+                queue: VecDeque::with_capacity(sockets),
+                queued: vec![false; sockets],
+                paused: vec![false; sockets],
+            }),
+            driver: Mutex::new(None),
+            last: AtomicUsize::new(0),
+            streak: AtomicU32::new(0),
         }
+    }
+
+    fn push_back(&self, index: usize) {
+        self.state.lock().unwrap().push(index, false);
     }
 
     fn push_front(&self, index: usize) {
-        if !self.queued[index].swap(true, Ordering::AcqRel) {
-            self.queue.lock().unwrap().push_front(index);
+        self.state.lock().unwrap().push(index, true);
+    }
+
+    /// The next socket to read. One that pauses is taken out of the queue and not
+    /// handed out: [`Ready::pause`] puts it back when the pause ends.
+    fn pop(&self) -> Option<usize> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            let index = state.queue.pop_front()?;
+            state.queued[index] = false;
+            if !state.paused[index] {
+                return Some(index);
+            }
         }
     }
 
-    fn pop(&self) -> Option<usize> {
-        let index = self.queue.lock().unwrap().pop_front()?;
-        self.queued[index].store(false, Ordering::Release);
-        Some(index)
+    /// Keeps socket `index` from being read for [`RECEIVE_ERROR_PAUSE`], then queues
+    /// it and wakes the driver. One pause has one task to end it.
+    fn pause(self: &Arc<Self>, index: usize) {
+        if std::mem::replace(&mut self.state.lock().unwrap().paused[index], true) {
+            return;
+        }
+        let ready = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(RECEIVE_ERROR_PAUSE).await;
+            {
+                let mut state = ready.state.lock().unwrap();
+                state.paused[index] = false;
+                state.push(index, false);
+            }
+            ready.wake_driver();
+        });
+    }
+
+    fn wake_driver(&self) {
+        if let Some(waker) = &*self.driver.lock().unwrap() {
+            waker.wake_by_ref();
+        }
     }
 
     /// Queues `index` for its next read: in front, so that a socket is emptied before
@@ -144,9 +258,7 @@ impl Wake for PortWaker {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.ready.push_back(self.index);
-        if let Some(waker) = &*self.ready.driver.lock().unwrap() {
-            waker.wake_by_ref();
-        }
+        self.ready.wake_driver();
     }
 }
 
@@ -348,6 +460,8 @@ pub(crate) struct BudSocket {
     /// One for a client and for a server on one port.
     ports: Vec<Port>,
     ready: Option<Arc<Ready>>,
+    /// The pause of the one socket of a set without `ready`.
+    pause: Arc<Pause>,
     /// Server on several ports.
     replies: Option<ReplyPorts>,
     /// The lowest segmentation limit of the sockets.
@@ -423,15 +537,7 @@ impl BudSocket {
         admission: Arc<dyn Admission>,
         counters: Arc<SocketCounters>,
     ) -> io::Result<Self> {
-        let ready = (sockets.len() > 1).then(|| {
-            Arc::new(Ready {
-                queue: Mutex::new(VecDeque::with_capacity(sockets.len())),
-                queued: sockets.iter().map(|_| AtomicBool::new(false)).collect(),
-                driver: Mutex::new(None),
-                last: AtomicUsize::new(0),
-                streak: AtomicU32::new(0),
-            })
-        });
+        let ready = (sockets.len() > 1).then(|| Arc::new(Ready::new(sockets.len())));
         let buffer = socket_buffer(sockets.len());
         let mut ports = Vec::with_capacity(sockets.len());
         let mut gso = usize::MAX;
@@ -465,12 +571,12 @@ impl BudSocket {
                 state,
                 waker,
                 errors: AtomicU32::new(0),
-                paused: Arc::new(AtomicBool::new(false)),
             });
         }
         Ok(Self {
             ports,
             ready,
+            pause: Arc::default(),
             replies,
             gso: AtomicUsize::new(gso),
             hop: hop.map(|hop| (hop.shared().clone(), Mutex::new(hop))),
@@ -620,14 +726,11 @@ impl BudSocket {
         if errors < RECEIVE_ERROR_STREAK {
             port.errors.store(errors + 1, Ordering::Relaxed);
             waker.wake_by_ref();
-        } else if !port.paused.swap(true, Ordering::AcqRel) {
-            let paused = port.paused.clone();
-            let waker = waker.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(RECEIVE_ERROR_PAUSE).await;
-                paused.store(false, Ordering::Release);
-                waker.wake();
-            });
+            return;
+        }
+        match &self.ready {
+            Some(ready) => ready.pause(index),
+            None => self.pause.start(waker),
         }
     }
 
@@ -739,8 +842,8 @@ impl AsyncUdpSocket for BudSocket {
     ) -> Poll<io::Result<usize>> {
         let Some(ready_ports) = &self.ready else {
             loop {
-                if self.ports[0].paused.load(Ordering::Acquire) {
-                    // The task that ends the pause wakes the driver.
+                if self.pause.holds(cx.waker()) {
+                    // The task that ends the pause wakes whoever asked last.
                     return Poll::Pending;
                 }
                 ready!(self.ports[0].io.poll_recv_ready(cx))?;
@@ -772,22 +875,27 @@ impl AsyncUdpSocket for BudSocket {
             }
         }
         // Sockets whose read failed in this call. They are asked for again when the
-        // call is left, not queued at once: the loop below would meet them again.
+        // call is left, however it is left, and not queued at once: the loop below
+        // would meet them again.
         let mut failed = Vec::new();
-        let mut read = None;
+        let mut result = Poll::Pending;
+        // A socket that pauses is not handed out here; the end of its pause queues it.
         while let Some(index) = ready_ports.pop() {
             let port = &self.ports[index];
-            if port.paused.load(Ordering::Acquire) {
-                // The task that ends the pause queues the socket.
-                continue;
-            }
             match port
                 .io
                 .poll_recv_ready(&mut Context::from_waker(&port.waker))
             {
                 // The socket's waker is registered now; it queues the socket again.
                 Poll::Pending => continue,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Err(error)) => {
+                    // The runtime no longer watches the socket. quinn ends the
+                    // endpoint for this; should it ask again, it meets the socket
+                    // again.
+                    ready_ports.push_back(index);
+                    result = Poll::Ready(Err(error));
+                    break;
+                }
                 Poll::Ready(Ok(())) => {}
             }
             // Either there is more to read or the readiness was stale and has to be
@@ -805,23 +913,24 @@ impl AsyncUdpSocket for BudSocket {
                     } else {
                         ready_ports.stay(index);
                     }
-                    read = Some(count);
+                    result = Poll::Ready(Ok(count));
                     break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     ready_ports.push_back(index);
                 }
+                // Once per call: a socket can come up a second time when its own
+                // waker queued it in between.
+                Err(_) if failed.contains(&index) => {}
                 Err(_) => failed.push(index),
             }
         }
         for index in failed {
-            // The socket's waker queues it and wakes the driver.
+            // The socket's waker queues it and wakes the driver; a pause does the
+            // same when it ends.
             self.receive_failed(index, &self.ports[index].waker);
         }
-        match read {
-            Some(count) => Poll::Ready(Ok(count)),
-            None => Poll::Pending,
-        }
+        result
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

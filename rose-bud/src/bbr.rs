@@ -58,20 +58,53 @@
 //!   the preceding flight was sent. Samples taken while the application had nothing to
 //!   send only count when they raise the estimate.
 //! * **`min_rtt`** is the smallest round-trip sample of the last ten seconds. When it
-//!   was not refreshed for that long the window drops for 200 ms (ProbeRTT) so that a
-//!   standing queue drains and the true value shows: to four packets, plus what the
-//!   peer holds back before it acknowledges (`held` without the share). The addition
-//!   is what keeps the samples of those 200 ms true. A sample is the time from the
-//!   sending of a packet to its acknowledgement, and a peer that acknowledges every
-//!   eleventh packet answers four packets only when its timer runs out, 25 ms later:
-//!   ProbeRTT would measure the timer. With room for one acknowledgement's worth of
-//!   packets on top of the four, the peer goes on acknowledging by count, at once.
+//!   was not refreshed for that long the window drops (ProbeRTT) so that a standing
+//!   queue drains and the true value shows. That has two parts.
+//!
+//!   First the window is four packets and nothing else, until an acknowledgement
+//!   leaves no more than four packets in flight: what was sent before is gone then,
+//!   up to that rest.
+//!
+//!   Then, for 200 ms and until a round trip ends, the window is four packets plus
+//!   the largest acknowledgement of the last round trips, if that covered more than
+//!   two packets. A sample is the time from the sending of a packet to its
+//!   acknowledgement, and a peer that acknowledges every eleventh packet answers
+//!   fewer only when its timer runs out, 25 ms later: with four packets ProbeRTT
+//!   would measure the timer. The room has to hold a whole acknowledgement's worth
+//!   of packets *beside* the rest of at most four. Then the first packets sent in
+//!   the second part are enough for the peer to acknowledge by count, that
+//!   acknowledgement lets as many go out at once, and so on: one train of packets
+//!   that is answered at once goes around for as long as the second part lasts,
+//!   whatever happens to the rest. (A window that is merely larger than one
+//!   acknowledgement does not do it. Thirteen packets with eight still in flight
+//!   become two groups of five and eight, each is answered by the timer and
+//!   released as it came, and no sample of the 200 ms is true.) The room is bounded
+//!   as `held` is, and by half a bandwidth-delay product where that is more than
+//!   sixteen packets, so that one acknowledgement after a stall on the way back
+//!   does not make a window that keeps the queue standing. On a path that holds
+//!   less than the peer acknowledges at once the two aims cannot both be had, and
+//!   up to sixteen packets of room win: a short queue is measured rather than the
+//!   peer's timer. On a line too slow for eleven packets in 25 ms the peer
+//!   acknowledges by its timer whatever the window is. Only round-trip samples
+//!   without the peer's delay would help there, and quinn does not pass them on.
+//!
+//!   What is delivered during ProbeRTT says how large the window was, not what the
+//!   path carries. The bandwidth estimate therefore only takes samples that raise
+//!   it, neither it nor the largest acknowledgement ages, and when ProbeRTT ends
+//!   both count as measured then. Otherwise 200 ms on a path with a round trip of
+//!   a few milliseconds are more than the ten round trips the estimate remembers,
+//!   and the connection would leave ProbeRTT with the rate of a few packets per
+//!   round trip and climb back by a quarter per cycle.
 //! * **Startup** runs with a gain of 2, which doubles the rate every round trip, until
 //!   the bandwidth grew by less than 25 % over three round trips. **Drain** then waits
 //!   until no more than one bandwidth-delay product and the allowance are in flight
 //!   when an acknowledgement arrives. `held` is not part of that, here and where
 //!   ProbeBW asks whether its queue is gone: the peer has just acknowledged and
-//!   holds nothing.
+//!   holds nothing. It is not part of the window of Drain either. A window with
+//!   `held` in it is filled up to `held` above the mark, and Drain would end only
+//!   with an acknowledgement as large as the largest of the last round trips,
+//!   which a peer that acknowledges packet by packet (after loss, as it has to)
+//!   does not send.
 //! * **ProbeBW** cycles the gain through `1.25, 0.75, 1, 1, 1, 1, 1, 1`, one phase per
 //!   `min_rtt`: one phase probes for more bandwidth, the next gives the queue it built
 //!   back.
@@ -130,6 +163,10 @@ const UNASKED_ACK_PACKETS: u64 = 2;
 const MAX_HELD_TIME: Duration = Duration::from_millis(25);
 /// The window never drops below this many packets.
 const MIN_WINDOW_PACKETS: u64 = 4;
+/// While ProbeRTT measures, an acknowledgement of up to this many packets gets its
+/// room whatever the path holds; a larger one up to half a bandwidth-delay product.
+/// A peer of this crate acknowledges eleven packets at once unless told otherwise.
+const PROBE_RTT_ROOM_PACKETS: u64 = 16;
 /// Fraction of a round trip's bytes that has to be lost before the loss is read as
 /// overload instead of line noise.
 const OVERLOAD_LOSS: f64 = 0.2;
@@ -350,11 +387,49 @@ impl Bbr {
         (beyond as f64).min(bandwidth * MAX_HELD_TIME.as_secs_f64()) as u64
     }
 
-    /// The window of ProbeRTT: the smallest one, with room for the packets the peer
-    /// waits for before it acknowledges. See the module documentation.
+    /// The window of ProbeRTT: the smallest one until what was in flight is gone,
+    /// then with room for the packets the peer waits for before it acknowledges. See
+    /// the module documentation.
     fn probe_rtt_window(&self) -> u64 {
-        self.min_window()
-            .saturating_add(self.unacknowledged(self.bandwidth.get()))
+        match self.probe_rtt_done {
+            None => self.min_window(),
+            Some(_) => self.min_window().saturating_add(self.probe_rtt_room()),
+        }
+    }
+
+    /// What one acknowledgement of the peer covers, when that is more than QUIC
+    /// acknowledges unasked: whole, because the packets it stands for have to fit
+    /// beside whatever else is in flight, and bounded so that the window of ProbeRTT
+    /// stays below what the path holds wherever that is possible.
+    fn probe_rtt_room(&self) -> u64 {
+        let batch = self.largest_batch.get();
+        if batch <= (UNASKED_ACK_PACKETS * self.mtu) as f64 {
+            return 0;
+        }
+        let bandwidth = self.bandwidth.get();
+        let half_path = self
+            .min_rtt
+            .map_or(0.0, |min_rtt| bandwidth * min_rtt.as_secs_f64() / 2.0);
+        let bound = (bandwidth * MAX_HELD_TIME.as_secs_f64())
+            .min(half_path.max((PROBE_RTT_ROOM_PACKETS * self.mtu) as f64));
+        batch.min(bound) as u64
+    }
+
+    /// Ends ProbeRTT. Its round trips said nothing about the path's rate, so what
+    /// was known before is as fresh as it gets.
+    fn leave_probe_rtt(&mut self, now: Instant) {
+        self.min_rtt_stamp = now;
+        self.probe_rtt_done = None;
+        self.bandwidth.reset(self.round, self.bandwidth.get());
+        self.largest_batch
+            .reset(self.round, self.largest_batch.get());
+        // Back to the search for the bandwidth only if it did not end in the
+        // meantime: nothing would end it a second time.
+        if self.filled {
+            self.enter_probe_bw(now);
+        } else {
+            self.mode = Mode::Startup;
+        }
     }
 
     fn sent(&mut self, now: Instant) {
@@ -418,9 +493,11 @@ impl Bbr {
         if let Some(rtt) = self.batch_rtt.take() {
             self.update_min_rtt(now, rtt);
         }
-        let batch = std::mem::take(&mut self.batch_acked);
-        if batch > 0 {
-            self.largest_batch.update(self.round, batch as f64);
+        let batch = std::mem::take(&mut self.batch_acked) as f64;
+        // In ProbeRTT only what is larger than anything before: its acknowledgements
+        // are as small as its window, and must not age the others out.
+        if batch > 0.0 && (self.mode != Mode::ProbeRtt || batch > self.largest_batch.get()) {
+            self.largest_batch.update(self.round, batch);
         }
         let mut round_start = false;
         if let Some(flight) = self.sample.take() {
@@ -435,7 +512,10 @@ impl Bbr {
             if self.min_rtt.is_some_and(|min_rtt| interval >= min_rtt) && !interval.is_zero() {
                 let rate = (self.delivered - flight.delivered) as f64 / interval.as_secs_f64();
                 self.round_rate = self.round_rate.max(rate);
-                if !(flight.app_limited || self.app_limited) || rate > self.bandwidth.get() {
+                // What the window of ProbeRTT lets through is no more a measure of
+                // the path than what an idle application sends.
+                let limited = flight.app_limited || self.app_limited || self.mode == Mode::ProbeRtt;
+                if !limited || rate > self.bandwidth.get() {
                     self.bandwidth.update(self.round, rate);
                 }
             }
@@ -463,8 +543,12 @@ impl Bbr {
     fn end_round(&mut self) {
         self.round += 1;
         self.next_round_delivered = self.delivered;
-        self.bandwidth.expire(self.round);
-        self.largest_batch.expire(self.round);
+        // The round trips of ProbeRTT do not age what was measured before them.
+        let probing = self.mode == Mode::ProbeRtt;
+        if !probing {
+            self.bandwidth.expire(self.round);
+            self.largest_batch.expire(self.round);
+        }
 
         // A round trip that lost this much was sent faster than the path carries.
         let total = self.round_acked + self.round_lost;
@@ -473,7 +557,7 @@ impl Bbr {
         if judged && lost > OVERLOAD_LOSS * total as f64 {
             // The queue in front of the bottleneck is shorter than the allowance.
             self.slack_share = (self.slack_share / 2.0).max(MIN_SLACK_SHARE);
-            if self.round_rate > 0.0 && self.round_rate < self.bandwidth.get() {
+            if !probing && self.round_rate > 0.0 && self.round_rate < self.bandwidth.get() {
                 self.bandwidth.reset(self.round, self.round_rate);
             }
             if !self.filled {
@@ -534,22 +618,16 @@ impl Bbr {
             }
             Mode::ProbeRtt => match self.probe_rtt_done {
                 None => {
-                    if in_flight <= self.probe_rtt_window() + self.mtu {
+                    // What was sent before ProbeRTT is gone, up to a rest that the
+                    // room of the second part does not count on.
+                    if in_flight <= self.min_window() {
                         self.probe_rtt_done = Some(now + PROBE_RTT_TIME);
                         self.min_rtt_stamp = now;
                     }
                 }
                 Some(done) => {
                     if now >= done && round_start {
-                        self.min_rtt_stamp = now;
-                        self.probe_rtt_done = None;
-                        // Back to the search for the bandwidth only if it did not end
-                        // in the meantime: nothing would end it a second time.
-                        if self.filled {
-                            self.enter_probe_bw(now);
-                        } else {
-                            self.mode = Mode::Startup;
-                        }
+                        self.leave_probe_rtt(now);
                     }
                 }
             },
@@ -599,8 +677,18 @@ impl Controller for Bbr {
     }
 
     fn window(&self) -> u64 {
-        if self.mode == Mode::ProbeRtt {
-            return self.probe_rtt_window();
+        match self.mode {
+            Mode::ProbeRtt => return self.probe_rtt_window(),
+            // Without `held`: Drain ends at this mark, and a window above it would
+            // be filled above it.
+            Mode::Drain => {
+                return self
+                    .flight(1.0)
+                    .map_or(INITIAL_WINDOW_PACKETS * self.mtu, |flight| {
+                        flight.max(self.min_window())
+                    });
+            }
+            Mode::Startup | Mode::ProbeBw => {}
         }
         match self.target(self.gain()) {
             // Until the path was measured: the initial window.
