@@ -169,6 +169,34 @@ fn ack_rate_is_clamped_at_eighty_percent() {
 }
 
 #[test]
+fn heavy_loss_bounds_what_is_in_flight() {
+    let now = Instant::now();
+    // 100 Mbit/s over a round trip of 250 ms.
+    let (mut controller, _) = brutal(12_500_000, now);
+    for _ in 0..990 {
+        controller.acked(now, 1200, Duration::from_millis(250));
+    }
+    controller.lost(now, 10 * 1200);
+    // 1 % lost: 60 000 packets may be in flight, far more than two round trips hold.
+    assert!((controller.loss() - 0.01).abs() < 1e-9);
+    let pacing = 12_500_000.0 / 0.99;
+    assert!(controller.window().abs_diff((pacing * 0.525) as u64 + 1200) <= 1);
+    // Half of everything lost, as with a rate declared at twice what the path carries:
+    // 1200 packets, where two round trips at the pacing rate are 8.2 MB.
+    controller.lost(now, 980 * 1200);
+    assert!((controller.loss() - 0.5).abs() < 1e-9);
+    assert_eq!(controller.ack_rate(), MIN_ACK_RATE);
+    assert_eq!(controller.pacing_rate(), 15_625_000);
+    assert_eq!(controller.window(), 1200 * 1200 + 1200);
+    // The floor stays: ten packets, whatever is lost.
+    let (mut slow, _) = brutal(MIN_BRUTAL_RATE, now);
+    slow.acked(now, 1200, Duration::from_millis(10));
+    slow.lost(now, 1_000_000 * 1200);
+    assert!(slow.loss() > 0.99);
+    assert_eq!(slow.window(), 12_000);
+}
+
+#[test]
 fn ack_rate_window_slides() {
     let start = Instant::now();
     let (mut controller, _) = brutal(1_000_000, start);

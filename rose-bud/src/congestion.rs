@@ -27,7 +27,8 @@
 //! pacing rate = max(target, MIN_BRUTAL_RATE) / ack_rate
 //! burst       = max(4 ms at the pacing rate, 10 packets)
 //! budget(t)   = min(burst, budget at the last datagram + pacing rate * time since)
-//! window      = max(10 packets, pacing rate * (2 * smoothed_rtt + 25 ms) + 1 packet)
+//! window      = max(10 packets, min(pacing rate * (2 * smoothed_rtt + 25 ms),
+//!                                   600 packets / lost fraction) + 1 packet)
 //! ```
 //!
 //! The bucket starts full. A datagram takes its size out of the budget, which never
@@ -54,6 +55,20 @@
 //!   as less than one full packet of the window is free, where Hysteria sends while
 //!   the bytes in flight do not exceed it; before the first round-trip sample the
 //!   window is the ten packets.
+//! * **The window under heavy loss.** Every lost packet is a hole in the receiver's
+//!   stream until its data arrived again, and a QUIC receiver keeps a bounded number
+//!   of them: quinn closes the connection with an internal error above 1024 pieces of
+//!   one stream (quic-go above 1000 gaps). The holes are about what is in flight
+//!   times the lost fraction. Hysteria's window is two round trips at the pacing rate
+//!   whatever is lost; here it is also at most `600 packets / lost fraction`, with
+//!   the fraction of the last five seconds that the ack rate is computed from, but
+//!   not clamped at 20 %. Up to that 20 % the bound is 3000 packets or more, 3.6 MB:
+//!   it is felt by a sender with more than that in flight, 115 Mbit/s over a round
+//!   trip of 250 ms. With half of the packets lost, a rate declared at twice what the
+//!   path carries, it is 1200 packets, and the sender then offers what the path
+//!   carries and about a third more instead of twice as much. Measured before the
+//!   bound, 100 Mbit/s declared over 50 Mbit/s at 150 ms: 7 of 13 downloads ended
+//!   with the connection closed, none of 12 with it.
 //! * **A lowest rate**, [`MIN_BRUTAL_RATE`]: below it the pacer would hold
 //!   acknowledgements for longer than the peer's `max_ack_delay` allows for. A lower
 //!   target is paced at the lowest rate.
@@ -68,7 +83,8 @@
 //! call). Should that order change, or the connection run on a socket without the
 //! cooperating poller, the controller finds its own wake-ups uncollected and falls
 //! back for good to a window that limits the rate by itself, less exactly:
-//! `max(10 packets, pacing rate * smoothed_rtt + 1 packet)`. [`BrutalHandle::is_paced`]
+//! `max(10 packets, pacing rate * smoothed_rtt + 1 packet)`, with the same bound under
+//! loss. [`BrutalHandle::is_paced`]
 //! tells.
 //!
 //! `quinn::Connection::stats().path.cwnd` of a Brutal connection reads `1` whenever it
@@ -103,6 +119,10 @@ const MAX_BURST_PACKETS: u64 = 10;
 const WINDOW_GAIN: u32 = 2;
 /// ... plus what is sent while the peer's pacer holds an acknowledgement back.
 const ACK_HOLD_SLACK: Duration = Duration::from_millis(25);
+/// What is in flight is kept so small that about this many packets of it are lost,
+/// going by the lost fraction of the last seconds. See "The window under heavy loss"
+/// in the module documentation.
+const LOSS_BUDGET_PACKETS: u64 = 600;
 /// What `window` returns while the pacer holds sending back. Never zero: quinn divides
 /// by the window.
 const WINDOW_CLOSED: u64 = 1;
@@ -332,6 +352,9 @@ pub struct Brutal {
     epoch: Instant,
     slots: [Slot; SLOT_COUNT],
     ack_rate: f64,
+    /// The lost fraction of the same samples, not clamped: 0 while the samples are too
+    /// few.
+    loss: f64,
     smoothed_rtt: Option<Duration>,
     pacer: Pacer,
     /// Names this controller in the wake-up slot. Clones keep it.
@@ -351,6 +374,7 @@ impl Brutal {
             epoch: now,
             slots: [Slot::default(); SLOT_COUNT],
             ack_rate: 1.0,
+            loss: 0.0,
             smoothed_rtt: None,
             pacer: Pacer {
                 budget: 0.0,
@@ -474,8 +498,25 @@ impl Brutal {
         // One packet on top: quinn never fills the last packet of a window. The
         // conversion from a float saturates, the addition has to as well.
         ((self.pacing() * flight.as_secs_f64()) as u64)
+            .min(self.loss_bound())
             .saturating_add(self.mtu)
             .max(floor)
+    }
+
+    /// The most that may be in flight for [`LOSS_BUDGET_PACKETS`] of it to be lost at
+    /// the measured lost fraction; no bound while nothing was lost.
+    fn loss_bound(&self) -> u64 {
+        if self.loss > 0.0 {
+            ((LOSS_BUDGET_PACKETS * self.mtu) as f64 / self.loss) as u64
+        } else {
+            u64::MAX
+        }
+    }
+
+    /// The lost fraction of the last seconds, between 0 and 1, not clamped like the
+    /// ack rate.
+    pub fn loss(&self) -> f64 {
+        self.loss
     }
 
     /// The acknowledged fraction currently used, between 0.8 and 1.
@@ -533,10 +574,14 @@ impl Brutal {
         }
         // quinn reports lost bytes only: take them for full packets.
         let packets = acked_packets + lost.div_ceil(self.mtu.max(1));
-        self.ack_rate = if packets < MIN_SAMPLE_PACKETS || acked + lost == 0 {
-            1.0
+        (self.ack_rate, self.loss) = if packets < MIN_SAMPLE_PACKETS || acked + lost == 0 {
+            (1.0, 0.0)
         } else {
-            (acked as f64 / (acked + lost) as f64).max(MIN_ACK_RATE)
+            let total = (acked + lost) as f64;
+            (
+                (acked as f64 / total).max(MIN_ACK_RATE),
+                lost as f64 / total,
+            )
         };
         self.shared
             .ack_rate_permille

@@ -702,16 +702,35 @@ Not implemented in the proxy layer:
   Stats, Ping or rate update message. Everything the two sides tell each other
   travels in the handshake (section 13). Every client-initiated bidirectional stream,
   including stream 0, is a relay request (section 14).
-* **The passthrough lane** for QUIC short-header packets (design section 6.4). QUIC
-  flows are relayed in DATAGRAM frames like any other UDP.
+* **The passthrough lane** for QUIC short-header packets (design section 6.4):
+  measured, not worth it. QUIC flows are relayed in DATAGRAM frames like any other
+  UDP. The lane was to be built only if a forwarder that does nothing but the lane's
+  cipher (HCTR2 over the packet, no QUIC) needs at most 0.80 times the server CPU of
+  the datagram lane, the highest of its runs against the lowest of the datagram
+  lane's: a real lane is dearer than that forwarder. One-way flows of 1200-byte
+  packets on loopback, server CPU per relayed packet, medians of three runs:
+
+  | | datagram lane | with `ack_threshold` 10 | forwarder | forwarder / tuned (worst / best) |
+  |---|---|---|---|---|
+  | download, 8 000 packets/s | 29.6 µs | 23.5 µs | 18.5 µs | 0.79 (0.89) |
+  | download, 20 000 packets/s | 25.2 µs | 21.8 µs | 16.9 µs | 0.78 (0.83) |
+  | upload, 8 000 packets/s | 27.3 µs | 23.8 µs | 20.4 µs | 0.86 (0.94) |
+  | upload, forwarder with the worker that port sets need | | | 24.0 µs | 1.01 (1.06) |
+
+  A lane for downloads with the uploads left on datagrams comes to 0.81 to 0.86 of
+  the tuned datagram lane before its own bookkeeping is counted. Most of what the
+  lane would have saved is had with the acknowledgement threshold, one option
+  (`ack_threshold` on the inbound, `--ack-threshold` on the client): 13 to 20 % of
+  the server CPU per relayed packet here, and 12 to 32 % of the proxy CPU of a TCP
+  download at 100 Mbit/s with the same goodput (`bench/RESULTS.md`).
 * **Two-queue scheduling of datagrams by class.** All relayed UDP shares the QUIC
   library's single datagram queue. Both ends bound it in time rather than by class
   (section 15.6): a flow that offers more than the tunnel sends loses its own excess
   and delays the other flows by at most the bound, but nothing gives a small flow
   precedence over a large one.
 * **A guard against a Brutal rate that the path cannot carry.** Neither this
-  implementation nor the one Brutal comes from lowers the rate; section 17 says what
-  happens.
+  implementation nor the one Brutal comes from lowers the rate. This one bounds what
+  such a sender has in flight when it loses much; section 17 says what happens.
 * **Server-measured loss for the `auto` policy.** The client decides from the loss it
   measures on its own sending direction (section 16.2).
 * **An ICMP answer for blocked QUIC flows.** A blocked packet is dropped silently; the
@@ -1239,11 +1258,13 @@ off:
 ```
 ack_rate    = max(0.8, acked bytes / (acked bytes + lost bytes))   over the last 5 seconds
 pacing rate = max(R, 65536) / ack_rate
-window      = max(10 packets, pacing rate * (2 * smoothed_rtt + 25 ms) + 1 packet)
+lost        = lost bytes / (acked bytes + lost bytes)                over the same 5 seconds
+window      = max(10 packets, min(pacing rate * (2 * smoothed_rtt + 25 ms),
+                                  600 packets / lost) + 1 packet)
 ```
 
-`ack_rate` is 1 while fewer than 50 packets were acknowledged or lost in those 5
-seconds. Before the first round-trip sample the window is 10 packets. ECN marks are
+`ack_rate` is 1 and `lost` is 0 (no bound from it) while fewer than 50 packets were
+acknowledged or lost in those 5 seconds. Before the first round-trip sample the window is 10 packets. ECN marks are
 ignored.
 
 The pacing rate is what limits sending. The pacer is a token bucket of
@@ -1261,7 +1282,19 @@ does the same.
 
 A declared rate above what the path carries is not corrected: the sender loses the
 excess at the bottleneck, reads it as loss, and raises its pacing rate up to
-`R / 0.8`.
+`R / 0.8`. What it has in flight is bounded, though, by the second term of the
+window. Every lost packet is a hole in the receiver's stream until its data arrived
+again, the holes are about what is in flight times the lost fraction, and a QUIC
+receiver keeps a limited number of them (below). The bound keeps them near 600. Up
+to the 20 % of loss that the ack rate compensates it is 3000 packets or more
+(3.6 MB) and is felt only by a sender with more than that in flight, 115 Mbit/s
+over a round trip of 250 ms. Beyond, it takes over from the pacer: a sender that
+loses half of its packets may have 1200 packets in flight. Measured with 100 Mbit/s
+declared over a path of 50 Mbit/s and a round trip of 150 ms (250 ms with the
+bottleneck's queue): the sender offers 71 to 74 Mbit/s instead of 97 to 102, a third
+of it is dropped instead of half, the goodput is the path's (46 to 50 Mbit/s), and
+12 of 12 downloads complete, where 7 of 13 ended with a closed connection without
+the bound.
 
 What bounds such a sender is the receiver's flow control, so the receive windows
 towards a declared rate are smaller than otherwise: 8 MiB per stream and 20 MiB per
@@ -1282,7 +1315,9 @@ not left to choice: the QUIC library keeps at most 1024 separate pieces of a str
 that wait for a hole to be filled, and closes the connection with an internal error
 ("too many gaps in stream buffer") when one more arrives. At 100 Mbit/s, 150 ms and
 a declared rate at the link's, 5 of 12 downloads ended that way after 18 to 22
-seconds with 16 MiB per stream, none of 30 with 8 MiB. Windows set by hand
+seconds with 16 MiB per stream, none of 30 with 8 MiB. (The count of pieces grows
+with what waits behind a hole, not only with the holes: pieces that were merged once
+are not merged again with what later fills the holes between them.) Windows set by hand
 (`--receive-window`, the fields of `BudTransport`) are used as given; whoever raises
 them towards a Brutal sender should declare a rate the path carries. A sender that
 answers loss (BBR, Cubic) was not seen to get there: 12 downloads with BBR at 10 and

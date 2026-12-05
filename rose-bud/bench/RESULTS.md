@@ -1,9 +1,10 @@
-# Bud comparison results (2026-12-04)
+# Bud comparison results (2026-12-04, additions 2026-12-05)
 
 Measured with the harness in this directory (`run/bench.py`) on a 4-vCPU virtual
 machine, tree at commit `d3b58f6`. Server and client run in two network namespaces
 joined by the userspace link emulator (`linkemu`); every protocol crosses the same
-emulated link. 139 runs, none failed.
+emulated link. 139 runs, none failed. The section "Brutal, receive windows,
+acknowledgement threshold" was measured a day later with the tree that contains it.
 
 Read the limits at the end before quoting any number.
 
@@ -142,14 +143,145 @@ transport headers included): direct TCP 52.0, bud 52.9 to 53.6, Hysteria 2 53.9,
 Snell 59.6. Per relayed UDP datagram (uplink, including the tunnel's own control
 traffic): direct 28, bud 101 to 103, Hysteria 2 121 to 129.
 
+## Brutal, receive windows, acknowledgement threshold (2026-12-05)
+
+Measured on the same machine with the tree of this commit; "before" is the build of
+commit `d3b58f6`, whose Brutal was a congestion window without a pacer. Unless a row
+says otherwise these are single runs with a 10 s steady window: read differences of
+a few per cent as noise. Rows were not repeated where the first run answered the
+question.
+
+### Brutal holds its rate
+
+Offered UDP payload over the declared rate, download, 100 Mbit/s link, no loss:
+
+| Declared, round trip | Bud | Bud before | Hysteria 2.14.0 |
+|---|---|---|---|
+| 2 Mbit/s, 30 ms | 1.000 | 1.623 | 1.000 |
+| 2 Mbit/s, 150 ms | 1.000 | 0.994 | 1.000 |
+| 10 Mbit/s, 30 ms | 0.999 | 1.007 | 1.000 |
+| 10 Mbit/s, 150 ms | 0.999 | 0.998 | 1.000 |
+| 20 Mbit/s, 4 ms | 0.999 | 1.067 | 0.999 |
+| 96 Mbit/s, 30 / 150 / 250 ms | 0.998 / 1.000 / 1.000 | 0.998 / 0.999 / 1.000 | 1.000 / 1.000 / 1.000 |
+| 50 Mbit/s, 30 ms, 1 % loss | 1.010 | 1.005 | 1.010 |
+| 50 Mbit/s, 30 ms, 5 % loss | 1.054 | 1.045 | 1.053 |
+| 1000 Mbit/s, unlimited link | 0.995 (976 Mbit/s) | 0.978 (960) | 0.998 (978) |
+
+Download and upload at once, 20 Mbit/s declared down and 1 Mbit/s up: the download
+gets 19.66 and 19.67 Mbit/s at 4 and 30 ms (Hysteria 19.61 and 19.63); before, 7.18
+and 14.81, because the upload, three to seven times over its rate, took the
+acknowledgements' place. A download on BBR beside an upload paced at 2 Mbit/s gets
+85.8 Mbit/s (Hysteria 93.2, before 48.6): the paced side's acknowledgements wait for
+its pacer (PROTOCOL.md section 17).
+
+Datagrams beside a download declared at 96 of 100 Mbit/s, 150 ms: p50 / p99 of the
+round trip 151 / 156 ms (Hysteria 151 / 154, before 155 / 172, idle 151).
+
+The price of pacing every datagram, no segmentation offload: proxy CPU 34 to 38 s/GB
+at 96 Mbit/s against 33 to 34 before (Hysteria 100 to 106); on the unlimited link 10.6
+against 9.4 s/GB (Hysteria 12.1).
+
+### Declared rate at the link's rate: the receive windows
+
+100 Mbit/s declared on the 100 Mbit/s link, so that the bottleneck's 100 ms queue is
+full for every implementation. Medians of 3 runs. "Dropped" is what the queue drops
+of what the sender offers; the datagram columns are 50 probes per second beside the
+download.
+
+Round trip 150 ms:
+
+| | Goodput | Dropped | Datagram p50 | Datagram loss |
+|---|---|---|---|---|
+| Bud, 8 / 20 MiB (the default towards a declared rate) | 94.7 | 1.0 % | 234 ms | 0.1 to 0.9 % |
+| Bud, 16 / 128 MiB | 95.1 | 10.2 % | 250 ms | 4.5 to 6.6 % |
+| Hysteria, 8 / 20 MB (its default) | 95.3 | 0.7 % | 210 to 236 ms | 0.6 to 2.0 % |
+| Hysteria, 16 / 128 MB | 96.0 | 9.4 % | 250 ms | 7.5 to 9.4 % |
+
+With 1 % random loss on top: Bud 8 / 20 96.9 Mbit/s, 0.2 % dropped, datagrams 213 to
+218 ms and 1.2 to 2.5 % lost; Hysteria 95.4, 0.0 %, 186 to 195 ms, 1.2 to 3.0 %. With
+5 %: Bud 94.4, Hysteria 91.3.
+
+With 16 / 128 MiB, 5 of Bud's 12 runs at 150 ms ended with a closed connection after
+18 to 22 s (PROTOCOL.md section 17: the QUIC library's limit of 1024 pieces of a
+stream); none of 30 with 8 / 20 MiB. Those runs are not in the medians.
+
+Round trip 30 ms: the windows are not reached and change nothing. All four rows:
+95.7 to 96.5 Mbit/s, 9.7 to 10.5 % dropped, datagrams 130 ms with 6 to 14 % lost.
+
+Proxy CPU in these rows: Bud 28 to 34 s/GB, Hysteria 93 to 103.
+
+### Declared rate that the path does not carry
+
+Round trip 150 ms. Bud with its default windows towards a declared rate.
+
+| | Bud | Bud before | Hysteria |
+|---|---|---|---|
+| 100 declared on a 50 Mbit/s path: goodput | 47.7 (median of 3) | no run completed | 45.3 |
+| the same: dropped at the queue | 34 % | | 50 % |
+| the same: datagrams lost beside it | 7 to 11 % | | 27 to 30 % |
+| the same with 1 % loss: goodput, dropped | 48.4, 33 % | no run completed | 43.7, 48 % |
+| 50 declared on a 100 Mbit/s path: goodput | 49.1 | 49.1 | 49.0 |
+| the same: datagram p50 / p99 | 151 / 154 ms | 151 / 157 | 151 / 168 |
+| 100 on 100, queue of 10 ms, 1 % loss: goodput, dropped | 96.1, 17.7 % | 93.3, 23.1 % | 90.8, 13.7 % |
+| 100 on 100, 1 % loss after the bottleneck: goodput, dropped | 94.2, 0.3 % | 96.7, 16.2 % | 95.0, 0.3 % |
+| 100 on 100, 5 % loss after the bottleneck: goodput, dropped | 83.8, 0.1 % | 88.6, 19.3 % | 87.2, 0.0 % |
+
+The first rows are what the bound on the flight under heavy loss is for (PROTOCOL.md
+section 17). Without it Bud offered 97 to 102 Mbit/s into the 50 Mbit/s path like
+Hysteria (90 to 94), and 7 of 13 runs ended with a closed connection, the earliest
+after 4 s, as did all 4 runs of the build before. With it Bud offers 71 to 74 Mbit/s and all 12
+runs completed.
+
+### Acknowledgement threshold
+
+`ack_threshold: 10` on the inbound and `--ack-threshold 10` on the client (adapters
+`bud-bbr-tuned`, `bud-brutal-tuned`) against the default, an acknowledgement for
+every second packet. TCP download at 100 Mbit/s (Brutal declared at 96), goodput in
+Mbit/s and proxy CPU in s/GB:
+
+| Round trip, loss | bud-bbr | bud-bbr-tuned | bud-brutal | bud-brutal-tuned |
+|---|---|---|---|---|
+| 30 ms, 0 % | 93.2, 30.9 | 93.7, 24.5 | 94.3, 33.6 | 94.4, 29.0 |
+| 30 ms, 1 % | 93.3, 24.9 | 93.1, 18.2 | 94.4, 27.9 | 94.4, 21.4 |
+| 30 ms, 5 % | 93.0, 24.5 | 94.3, 18.2 | 94.1, 26.3 | 94.2, 21.3 |
+| 150 ms, 0 % | 90.0, 30.3 | 89.3, 24.2 | 94.3, 31.4 | 94.4, 27.6 |
+| 150 ms, 1 % | 93.1, 24.2 | 92.6, 18.3 | 94.2, 26.3 | 94.4, 21.0 |
+| 150 ms, 5 % | 86.3, 26.8 | 86.7, 19.5 | 94.1, 27.9 | 93.8, 21.0 |
+
+Upload at 30 ms, bud-bbr against bud-bbr-tuned: 92.6, 32.0 against 92.3, 23.2 without
+loss; 92.8, 26.2 against 92.3, 17.9 with 1 %. Datagrams beside a download at 30 ms:
+p50 36.1 against 36.9 ms without loss, 35.8 against 36.0 ms with 1 %, the same loss.
+
+The same goodput within the run-to-run noise in all 16 pairs, 12 to 32 % less proxy
+CPU. The threshold is not the default: these are single runs at one link rate, and
+low rates, competing flows and real networks were not measured with it.
+
+### The passthrough lane was not built
+
+The lane for QUIC short-header packets was to be built only if a forwarder that
+does nothing but the lane's cipher needs at most 0.80 times the server CPU of the
+datagram lane, its highest run against the datagram lane's lowest. One-way flows of
+1200-byte packets on loopback, server CPU per relayed packet in µs, three runs each:
+
+| | Datagram lane | With threshold 10 | Forwarder | Forwarder / tuned: medians (worst / best) |
+|---|---|---|---|---|
+| Download, 8 000 packets/s | 29.6, 26.3, 31.0 | 21.9, 23.5, 24.4 | 18.5, 19.4, 16.9 | 0.79 (0.89) |
+| Download, 20 000 packets/s | 26.1, 25.2, 23.2 | 22.0, 21.8, 20.8 | 16.3, 17.3, 16.9 | 0.78 (0.83) |
+| Upload, 8 000 packets/s | 27.3, 29.2, 26.3 | 23.1, 23.8, 26.0 | 19.6, 20.4, 21.7 | 0.86 (0.94) |
+| Upload, forwarder with the worker port sets need | | | 24.6, 24.0, 23.3 | 1.01 (1.06) |
+
+No row meets the rule, and a lane for downloads alone with the uploads left on
+datagrams comes to 0.81 to 0.86 of the tuned datagram lane before its own
+bookkeeping. The acknowledgement threshold takes 13 to 20 % off the datagram lane
+here for one option.
+
 ## Limits
 
 * Emulated link in one VM: no real network, no reordering, no cross traffic, IPv4 only.
 * Loss is random and independent of congestion, which favours senders that do not
   treat loss as congestion (BBR, Brutal) over Cubic by construction.
 * One flow per run. How Bud's BBR and Brutal share a bottleneck with other flows was
-  not measured (`PARTS=compete`), nor Brutal with a wrong declared rate
-  (`PARTS=brutal`), nor burst loss (`PARTS=burst`).
+  not measured (`PARTS=compete`), nor burst loss (`PARTS=burst`).
 * Most cells are single 10-second windows; only the lossy 150 ms cells of the four
   BBR/Brutal setups were repeated three times.
 * The Snell client is the third-party opensnell; Snell UDP could not be measured
