@@ -690,6 +690,50 @@ async fn bbr_fills_a_line_without_overdriving_it() {
     );
 }
 
+/// By default the peer acknowledges once per eleven packets
+/// ([`rose_bud::DEFAULT_ACK_THRESHOLD`]). On a line whose bandwidth-delay product is
+/// less than that, a window that follows the delivery rate would wait for the peer's
+/// timer once per round trip and shrink with every estimate: 15 % and 32 % of these
+/// two lines before the controller allowed for what the peer holds back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bbr_fills_short_and_slow_lines_with_few_acknowledgements() {
+    let _quiet = quiet().await;
+    // 20 Mbit/s with a round trip of 4 ms, 5 Mbit/s with one of 10 ms.
+    for (rate, one_way) in [(2_500_000, 2), (625_000, 5)] {
+        let line = Link {
+            rate,
+            one_way: Duration::from_millis(one_way),
+            ..LINE
+        };
+        let server =
+            ProxyServer::start_with(|config| config.congestion = CongestionControl::Bbr).await;
+        assert_eq!(
+            rose_bud::BudTransport::server_default().ack_eliciting_threshold,
+            Some(rose_bud::DEFAULT_ACK_THRESHOLD)
+        );
+        let relay = LinkRelay::start(server.addr, line).await;
+        let client = connected(server.client_config_via(relay.addr)).await;
+        let flight = fly(
+            &server,
+            0,
+            &client,
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+        )
+        .await;
+        let share = flight.goodput / rate as f64;
+        println!(
+            "bbr on {rate} B/s with a round trip of {} ms: {share:.3} of the line, loss {:.3}, \
+             window {} B",
+            2 * one_way,
+            flight.loss,
+            flight.window
+        );
+        assert!(share > 0.6, "{share:.3} of {rate} B/s");
+        assert!(flight.loss < 0.05, "loss {:.3}", flight.loss);
+    }
+}
+
 /// The same for a server that runs Brutal and a client that declared no rate: the
 /// connection falls back to BBR, even when the server has a rate cap, and must not be
 /// driven at the cap.

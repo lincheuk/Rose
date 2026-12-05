@@ -2,6 +2,8 @@ use super::*;
 
 const MTU: u16 = 1200;
 const PACKET: u64 = MTU as u64;
+/// How long the receiver of a [`Path`] holds an acknowledgement back at most.
+const ACK_DELAY: Duration = Duration::from_millis(25);
 
 /// A sender that keeps one window in flight, as quinn does, over a bottleneck with a
 /// tail-drop queue and a fixed propagation delay.
@@ -20,6 +22,13 @@ struct Path {
     busy_until: Instant,
     /// `(when the sender learns, sent, acknowledged or lost)`, in order of the first.
     pending: VecDeque<(Instant, Instant, bool)>,
+    /// The receiver acknowledges this many packets at once, or what it has after
+    /// [`ACK_DELAY`]. One: every packet as it arrives.
+    ack_every: usize,
+    /// When the packets were sent that the receiver has and did not acknowledge yet,
+    /// and when the first of them arrived.
+    unacknowledged: Vec<Instant>,
+    unacknowledged_since: Instant,
     in_flight: u64,
     smoothed_rtt: Duration,
     budget: f64,
@@ -41,6 +50,9 @@ impl Path {
             drop_every: 0,
             busy_until: now,
             pending: VecDeque::new(),
+            ack_every: 1,
+            unacknowledged: Vec::new(),
+            unacknowledged_since: now,
             in_flight: 0,
             smoothed_rtt: round_trip,
             budget: 0.0,
@@ -59,22 +71,30 @@ impl Path {
         self.now += STEP;
         let now = self.now;
 
-        let mut any = false;
         while self.pending.front().is_some_and(|(at, _, _)| *at <= now) {
             let (_, sent, acknowledged) = self.pending.pop_front().unwrap();
-            self.in_flight -= PACKET;
             if acknowledged {
-                self.controller.acked(now, sent, PACKET, false);
-                self.delivered += PACKET;
-                let rtt = now - sent;
-                self.smoothed_rtt = (self.smoothed_rtt * 7 + rtt) / 8;
-                any = true;
+                if self.unacknowledged.is_empty() {
+                    self.unacknowledged_since = now;
+                }
+                self.unacknowledged.push(sent);
             } else {
+                self.in_flight -= PACKET;
                 self.controller.lost(PACKET);
                 self.lost += PACKET;
             }
         }
-        if any {
+        let due = self.unacknowledged.len() >= self.ack_every
+            || now - self.unacknowledged_since >= ACK_DELAY;
+        if due && !self.unacknowledged.is_empty() {
+            for sent in std::mem::take(&mut self.unacknowledged) {
+                self.in_flight -= PACKET;
+                self.controller.acked(now, sent, PACKET, false);
+                self.delivered += PACKET;
+            }
+            // As quinn does it: from the newest packet an acknowledgement covers.
+            let rtt = now - self.controller.first_sent;
+            self.smoothed_rtt = (self.smoothed_rtt * 7 + rtt) / 8;
             self.controller.end_acks(now, self.in_flight);
         }
 
@@ -251,6 +271,74 @@ fn a_queue_shorter_than_the_allowance_shrinks_the_allowance() {
     path.run(Duration::from_secs(3));
     assert!(path.loss() < 0.2, "loss {:.3}", path.loss());
     assert!(path.goodput(Duration::from_secs(3)) > 0.7 * rate as f64);
+}
+
+/// A peer that acknowledges eleven packets at once has up to ten that count as in
+/// flight and are not. On a path whose bandwidth-delay product is smaller than that,
+/// a window without room for them is used up before the eleventh packet is sent, the
+/// acknowledgement comes with the peer's timer, and the estimate follows the delivery
+/// rate down.
+#[test]
+fn few_acknowledgements_do_not_starve_a_short_path() {
+    for (rate, round_trip) in [(2_500_000, 4), (625_000, 10), (250_000, 30), (2_500_000, 1)] {
+        let mut path = Path::new(
+            rate,
+            Duration::from_millis(round_trip),
+            Duration::from_millis(100),
+        );
+        path.ack_every = 11;
+        path.run(Duration::from_secs(3));
+        path.reset_counters();
+        path.run(Duration::from_secs(5));
+        let goodput = path.goodput(Duration::from_secs(5));
+        assert!(
+            goodput > 0.85 * rate as f64,
+            "{rate} B/s over {round_trip} ms: goodput {goodput}"
+        );
+        assert!(path.loss() < 0.02, "loss {:.3}", path.loss());
+        // What is allowed for is what the peer holds, not a multiple of it.
+        let window = path.controller.window();
+        let bdp = rate * round_trip / 1000;
+        assert!(
+            window <= 2 * bdp + rate / 100 + 16 * PACKET,
+            "{rate} B/s over {round_trip} ms: window {window}"
+        );
+    }
+}
+
+/// The allowance for held acknowledgements is what one acknowledgement covers beyond
+/// the two packets QUIC acknowledges together unasked, and it is bounded by time: one
+/// acknowledgement for everything that arrived during a stall of the way back does
+/// not open the window by all of it.
+#[test]
+fn the_allowance_for_held_acknowledgements() {
+    let mut bbr = Bbr::new(Instant::now(), MTU);
+    let bandwidth = 1_000_000.0;
+    assert_eq!(bbr.held(bandwidth), 0);
+    for (packets, held) in [(1, 0), (2, 0), (3, 1), (11, 9)] {
+        bbr.largest_batch.reset(0, (packets * PACKET) as f64);
+        assert_eq!(bbr.held(bandwidth), held * PACKET, "{packets} packets");
+    }
+    // 25 ms at the estimated bandwidth, however much one acknowledgement covered.
+    bbr.largest_batch.reset(0, 1e9);
+    assert_eq!(bbr.held(bandwidth), 25_000);
+    assert_eq!(bbr.held(0.0), 0);
+    // Loss that halved the allowance halved this too.
+    bbr.slack_share = 0.5;
+    assert_eq!(bbr.held(bandwidth), 12_500);
+
+    // The largest acknowledgement of the last ten round trips counts.
+    let mut path = Path::new(
+        625_000,
+        Duration::from_millis(10),
+        Duration::from_millis(100),
+    );
+    path.ack_every = 11;
+    path.run(Duration::from_secs(2));
+    assert_eq!(path.controller.largest_batch.get(), (11 * PACKET) as f64);
+    path.ack_every = 1;
+    path.run(Duration::from_secs(2));
+    assert!(path.controller.largest_batch.get() <= (2 * PACKET) as f64);
 }
 
 #[test]

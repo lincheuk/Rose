@@ -43,6 +43,14 @@ pub const ZERO_RTT_MAX_DATAGRAM_FRAME: u32 = 1200;
 /// and nothing below.
 pub const MAX_ACK_THRESHOLD: u32 = 100;
 
+/// [`BudTransport::ack_eliciting_threshold`] of the defaults: the peer acknowledges
+/// once per eleven packets instead of every second one. An acknowledgement is a
+/// packet to send, receive and decrypt and, on the end that receives it, a wake-up of
+/// its own at rates where packets arrive one by one. With the server on one core at
+/// 100 Mbit/s this took 54 % off the server's CPU time for a download and 25 % for an
+/// upload, at the same goodput (`bench/RESULTS.md`).
+pub const DEFAULT_ACK_THRESHOLD: u32 = 10;
+
 /// Per-stream receive window towards a peer that may send at a declared rate (Brutal);
 /// see [`BudTransport::cap_windows_for_declared_rates`].
 pub const DECLARED_RATE_STREAM_RECEIVE_WINDOW: u32 = 8 << 20;
@@ -119,7 +127,9 @@ pub struct BudTransport {
     /// 335 Mbit/s at 200 ms.
     pub cap_windows_for_declared_rates: bool,
     /// How many packets that ask for an acknowledgement the **peer** may receive before
-    /// it has to send one; `None` leaves the peer at its default of two.
+    /// it has to send one. The defaults set [`DEFAULT_ACK_THRESHOLD`]; 1 is what QUIC
+    /// does unasked (an acknowledgement for every second packet), and `None` does not
+    /// ask at all, which comes to the same.
     ///
     /// The value an end sets governs the acknowledgements it receives: a server's
     /// value counts for downloads, a client's for uploads. Fewer acknowledgements are
@@ -157,7 +167,7 @@ impl BudTransport {
             datagram_send_buffer_size: 1 << 20,
             mtu_discovery: true,
             cap_windows_for_declared_rates: true,
-            ack_eliciting_threshold: None,
+            ack_eliciting_threshold: Some(DEFAULT_ACK_THRESHOLD),
             tune: None,
         }
     }

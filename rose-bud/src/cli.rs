@@ -43,8 +43,8 @@ Options:
   --receive-window S,C    receive windows in MiB, per stream and for the connection:
                           what the server may have on its way to this client at once
                           (default 16,128, and 8,20 with --down-mbps)
-  --ack-threshold N       let the server acknowledge once per N + 1 packets instead of
-                          every second one (1 to 100; saves CPU on uploads)
+  --ack-threshold N       let the server acknowledge once per N + 1 packets (1 to 100,
+                          default 10; 1 is every second packet, as QUIC does unasked)
 
 keygen prints a fresh server key pair and a fresh user key.
 pubkey prints the public key that belongs to a server's private key.";
@@ -325,7 +325,9 @@ fn parse_client_options(
         config.transport.receive_window = connection;
         config.transport.cap_windows_for_declared_rates = false;
     }
-    config.transport.ack_eliciting_threshold = ack_threshold;
+    if ack_threshold.is_some() {
+        config.transport.ack_eliciting_threshold = ack_threshold;
+    }
     if ports.len() > 1 {
         let mut hop = HopConfig::new(ports);
         if let Some(interval) = hop_interval {

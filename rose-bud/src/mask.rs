@@ -11,7 +11,7 @@
 //! The first keystream block is the same in both cases, which lets the receiver unmask the
 //! first byte before it knows which case applies.
 
-use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Block};
 
 /// Length of the sample at the end of each datagram.
@@ -44,7 +44,7 @@ impl Mask {
     }
 
     fn first_block(&self, sample: &[u8]) -> [u8; 16] {
-        let mut block = Block::clone_from_slice(sample);
+        let mut block = Block::from(<[u8; 16]>::try_from(sample).expect("16-byte sample"));
         self.cipher.encrypt_block(&mut block);
         block.into()
     }

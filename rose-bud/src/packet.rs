@@ -7,9 +7,9 @@
 use crate::crypto::{self, HASH_LEN, TAG_LEN};
 use crate::keys::Deployment;
 use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit as BlockKeyInit};
+use aes::cipher::{BlockCipherEncrypt, KeyInit as BlockKeyInit};
 use aes_gcm::Aes128Gcm;
-use aes_gcm::aead::AeadInPlace;
+use aes_gcm::aead::AeadInOut;
 use bytes::BytesMut;
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
@@ -55,14 +55,22 @@ pub enum BudCipher {
 }
 
 impl BudCipher {
-    /// AES-128-GCM when the CPU has AES instructions, ChaCha20-Poly1305 otherwise.
+    /// AES-128-GCM when the CPU has instructions for both halves of it, the cipher and
+    /// the carry-less multiplication of its authentication tag; ChaCha20-Poly1305
+    /// otherwise. With only one of the two in hardware AES-GCM is the slower choice.
+    /// These are the features the `aes` and `polyval` crates look for at run time.
     pub fn preferred() -> Self {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        if std::arch::is_x86_feature_detected!("aes") {
+        if std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("avx")
+        {
             return Self::Aes128Gcm;
         }
         #[cfg(target_arch = "aarch64")]
-        if std::arch::is_aarch64_feature_detected!("aes") {
+        if std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+        {
             return Self::Aes128Gcm;
         }
         Self::ChaCha20Poly1305
@@ -127,8 +135,8 @@ impl BudPacketKey {
     pub(crate) fn seal(&self, packet: u64, header: &[u8], payload: &mut [u8]) -> [u8; TAG_LEN] {
         let nonce = self.nonce(packet);
         let tag = match &self.aead {
-            Aead::Aes(c) => c.encrypt_in_place_detached(&nonce.into(), header, payload),
-            Aead::ChaCha(c) => c.encrypt_in_place_detached(&nonce.into(), header, payload),
+            Aead::Aes(c) => c.encrypt_inout_detached(&nonce.into(), header, payload.into()),
+            Aead::ChaCha(c) => c.encrypt_inout_detached(&nonce.into(), header, payload.into()),
         }
         .expect("QUIC packet within AEAD length limits");
         tag.into()
@@ -149,9 +157,11 @@ impl BudPacketKey {
         let nonce = self.nonce(packet);
         let tag: &[u8; TAG_LEN] = (&*tag).try_into().expect("tag length");
         match &self.aead {
-            Aead::Aes(c) => c.decrypt_in_place_detached(&nonce.into(), header, payload, tag.into()),
+            Aead::Aes(c) => {
+                c.decrypt_inout_detached(&nonce.into(), header, payload.into(), tag.into())
+            }
             Aead::ChaCha(c) => {
-                c.decrypt_in_place_detached(&nonce.into(), header, payload, tag.into())
+                c.decrypt_inout_detached(&nonce.into(), header, payload.into(), tag.into())
             }
         }
         .map_err(|_| CryptoError)?;
@@ -276,7 +286,8 @@ impl BudHeaderKey {
                 // RFC 9001 section 5.4.4: counter = sample[0..4] (little endian),
                 // nonce = sample[4..16].
                 let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
-                let mut cipher = ChaCha20::new(key.into(), sample[4..16].into());
+                let nonce: &[u8; 12] = sample[4..16].try_into().expect("12-byte nonce");
+                let mut cipher = ChaCha20::new(key.into(), nonce.into());
                 cipher.seek(u64::from(counter) * 64);
                 cipher.apply_keystream(&mut mask);
             }

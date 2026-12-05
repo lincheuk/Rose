@@ -463,12 +463,13 @@ cmd = [
 ]
 ready = "tcp:127.0.0.1:${socks_port}"
 
-# The same tunnel with sparser acknowledgements: each end asks the other to
-# acknowledge after more than 10 packets instead of after two (still within
-# 25 ms). Fewer packets to send, receive and decrypt; see RESULTS.md for
-# what it costs in goodput.
-[adapter.bud-bbr-tuned]
-description = "As bud-bbr, with acknowledgements once per 11 packets instead of every second one (ack_threshold 10 on both ends)"
+# The same tunnel with the acknowledgements QUIC sends unasked, one for every
+# second packet, instead of the default of one per eleven packets (still within
+# 25 ms): the default before 2026-12-05, kept to measure what the threshold
+# saves. In RESULTS.md the rows of that date and before call the threshold of
+# 10 "tuned" and this "bud-bbr" / "bud-brutal".
+[adapter.bud-bbr-ack1]
+description = "As bud-bbr, with an acknowledgement for every second packet instead of one per 11 (ack_threshold 1 on both ends)"
 requires = ["rose", "bud-client"]
 lazy = true
 socks = "127.0.0.1:${socks_port}"
@@ -476,11 +477,11 @@ socks = "127.0.0.1:${socks_port}"
 #   --var bud_extra=--fast-open     or     --var bud_extra=--no-zero-rtt
 vars = { bud_extra = "" }
 
-[adapter.bud-bbr-tuned.version]
+[adapter.bud-bbr-ack1.version]
 cmd = ["${bin}/rose", "--version"]
 regex = '(\d+\.\d+\.\d+\S*)'
 
-[adapter.bud-bbr-tuned.files]
+[adapter.bud-bbr-ack1.files]
 "server.json" = """
 {
   "inbounds": [
@@ -492,29 +493,30 @@ regex = '(\d+\.\d+\.\d+\S*)'
       "private_key": "yqD0I9pNspaxrVoEKgNZ2SD8IyQwIzZA-6b5jYfB0Y0",
       "users": [ { "name": "bench", "secret": "${password}" } ],
       "congestion": "bbr",
-      "ack_threshold": 10
+      "ack_threshold": 1
     }
   ]
 }
 """
 
-[adapter.bud-bbr-tuned.server]
+[adapter.bud-bbr-ack1.server]
 cmd = ["${bin}/rose", "run", "-m", "standalone", "-c", "${work}/server.json"]
 ready = "udp:${server_port}"
 
-[adapter.bud-bbr-tuned.client]
+[adapter.bud-bbr-ack1.client]
 cmd = [
     "/bin/sh", "-c",
-    "exec ${bin}/bud-client --listen 127.0.0.1:${socks_port} --server ${server_ip}:${server_port} --server-key wK8OBXoR8y61llMAQdLLp2foQz-FzPCqUATUyrN6mA8 --user-secret ${password} --congestion bbr --ack-threshold 10 ${bud_extra}",
+    "exec ${bin}/bud-client --listen 127.0.0.1:${socks_port} --server ${server_ip}:${server_port} --server-key wK8OBXoR8y61llMAQdLLp2foQz-FzPCqUATUyrN6mA8 --user-secret ${password} --congestion bbr --ack-threshold 1 ${bud_extra}",
 ]
 ready = "tcp:127.0.0.1:${socks_port}"
 
-# The same tunnel with sparser acknowledgements: each end asks the other to
-# acknowledge after more than 10 packets instead of after two (still within
-# 25 ms). Fewer packets to send, receive and decrypt; see RESULTS.md for
-# what it costs in goodput.
-[adapter.bud-brutal-tuned]
-description = "As bud-brutal, with acknowledgements once per 11 packets instead of every second one (ack_threshold 10 on both ends)"
+# The same tunnel with the acknowledgements QUIC sends unasked, one for every
+# second packet, instead of the default of one per eleven packets (still within
+# 25 ms): the default before 2026-12-05, kept to measure what the threshold
+# saves. In RESULTS.md the rows of that date and before call the threshold of
+# 10 "tuned" and this "bud-bbr" / "bud-brutal".
+[adapter.bud-brutal-ack1]
+description = "As bud-brutal, with an acknowledgement for every second packet instead of one per 11 (ack_threshold 1 on both ends)"
 requires = ["rose", "bud-client"]
 lazy = true
 socks = "127.0.0.1:${socks_port}"
@@ -522,11 +524,11 @@ socks = "127.0.0.1:${socks_port}"
 #   --var bud_extra=--fast-open     or     --var bud_extra=--no-zero-rtt
 vars = { bud_extra = "" }
 
-[adapter.bud-brutal-tuned.version]
+[adapter.bud-brutal-ack1.version]
 cmd = ["${bin}/rose", "--version"]
 regex = '(\d+\.\d+\.\d+\S*)'
 
-[adapter.bud-brutal-tuned.files]
+[adapter.bud-brutal-ack1.files]
 "server.json" = """
 {
   "inbounds": [
@@ -538,19 +540,19 @@ regex = '(\d+\.\d+\.\d+\S*)'
       "private_key": "yqD0I9pNspaxrVoEKgNZ2SD8IyQwIzZA-6b5jYfB0Y0",
       "users": [ { "name": "bench", "secret": "${password}" } ],
       "congestion": "brutal",
-      "ack_threshold": 10
+      "ack_threshold": 1
     }
   ]
 }
 """
 
-[adapter.bud-brutal-tuned.server]
+[adapter.bud-brutal-ack1.server]
 cmd = ["${bin}/rose", "run", "-m", "standalone", "-c", "${work}/server.json"]
 ready = "udp:${server_port}"
 
-[adapter.bud-brutal-tuned.client]
+[adapter.bud-brutal-ack1.client]
 cmd = [
     "/bin/sh", "-c",
-    "exec ${bin}/bud-client --listen 127.0.0.1:${socks_port} --server ${server_ip}:${server_port} --server-key wK8OBXoR8y61llMAQdLLp2foQz-FzPCqUATUyrN6mA8 --user-secret ${password} --congestion brutal --up-mbps ${rate_up_mbit} --down-mbps ${rate_down_mbit} --ack-threshold 10 ${bud_extra}",
+    "exec ${bin}/bud-client --listen 127.0.0.1:${socks_port} --server ${server_ip}:${server_port} --server-key wK8OBXoR8y61llMAQdLLp2foQz-FzPCqUATUyrN6mA8 --user-secret ${password} --congestion brutal --up-mbps ${rate_up_mbit} --down-mbps ${rate_down_mbit} --ack-threshold 1 ${bud_extra}",
 ]
 ready = "tcp:127.0.0.1:${socks_port}"

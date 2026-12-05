@@ -10,13 +10,13 @@ keywords = ["bud", "quic", "noise", "proxy", "tokio"]
 categories = ["network-programming", "asynchronous", "cryptography"]
 
 [dependencies]
-aes = "0.8"
-aes-gcm = "0.10"
+aes = "0.9"
+aes-gcm = "0.11"
 base64ct = { version = "1", features = ["alloc"] }
 blake2 = "0.10"
 bytes = "1"
-chacha20 = "0.9"
-chacha20poly1305 = "0.10"
+chacha20 = "0.10"
+chacha20poly1305 = "0.11"
 getrandom = "0.4"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
 quinn-proto = { version = "0.11", default-features = false }
@@ -37,5 +37,5 @@ path = "src/bin/bud-server.rs"
 
 [dev-dependencies]
 hmac = "0.12"
-ctr = "0.9"
+ctr = "0.10"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

@@ -449,7 +449,10 @@ fn the_receive_windows_are_parsed() {
 #[test]
 fn the_acknowledgement_threshold_is_parsed() {
     let options = hopping("h:443", &[]).unwrap();
-    assert_eq!(options.config.transport.ack_eliciting_threshold, None);
+    assert_eq!(
+        options.config.transport.ack_eliciting_threshold,
+        Some(crate::DEFAULT_ACK_THRESHOLD)
+    );
     let options = hopping("h:443", &["--ack-threshold", "10"]).unwrap();
     assert_eq!(options.config.transport.ack_eliciting_threshold, Some(10));
     for bad in ["0", "101", "-1", "ten"] {

@@ -3,7 +3,7 @@
 
 use blake2::digest::{FixedOutput, Update};
 use blake2::{Blake2s256, Digest};
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -97,7 +97,7 @@ pub(crate) fn seal(key: &[u8; HASH_LEN], aad: &[u8], plaintext: &[u8]) -> Vec<u8
     let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
     out.extend_from_slice(plaintext);
     let tag = cipher
-        .encrypt_in_place_detached(&[0u8; 12].into(), aad, &mut out)
+        .encrypt_inout_detached(&[0u8; 12].into(), aad, out.as_mut_slice().into())
         .expect("ChaCha20-Poly1305 message within length limits");
     out.extend_from_slice(&tag);
     out
@@ -107,10 +107,16 @@ pub(crate) fn seal(key: &[u8; HASH_LEN], aad: &[u8], plaintext: &[u8]) -> Vec<u8
 pub(crate) fn open(key: &[u8; HASH_LEN], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
     let split = sealed.len().checked_sub(TAG_LEN)?;
     let (ciphertext, tag) = sealed.split_at(split);
+    let tag: &[u8; TAG_LEN] = tag.try_into().ok()?;
     let cipher = ChaCha20Poly1305::new(key.into());
     let mut out = ciphertext.to_vec();
     cipher
-        .decrypt_in_place_detached(&[0u8; 12].into(), aad, &mut out, tag.into())
+        .decrypt_inout_detached(
+            &[0u8; 12].into(),
+            aad,
+            out.as_mut_slice().into(),
+            tag.into(),
+        )
         .ok()?;
     Some(out)
 }

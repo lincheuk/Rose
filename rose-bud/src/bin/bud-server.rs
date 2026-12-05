@@ -26,8 +26,8 @@ Options:
   --recv-mbps N             the server's receive rate announced to clients, in Mbit/s
                             (at least 0.525)
   --quic-advice POLICY      advice to clients on QUIC to port 443: auto, block or tunnel
-  --ack-threshold N         let clients acknowledge once per N + 1 packets instead of
-                            every second one (1 to 100; saves CPU on downloads)
+  --ack-threshold N         let clients acknowledge once per N + 1 packets (1 to 100,
+                            default 10; 1 is every second packet, as QUIC does unasked)
   --no-udp                  do not relay UDP
   --no-zero-rtt             do not accept requests in the first flight";
 
@@ -146,7 +146,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
         .with_udp_enabled(udp)
         .with_accept_zero_rtt(zero_rtt)
         .with_quic_advice(advice);
-    config.transport.ack_eliciting_threshold = ack_threshold;
+    if ack_threshold.is_some() {
+        config.transport.ack_eliciting_threshold = ack_threshold;
+    }
     Ok(config)
 }
 

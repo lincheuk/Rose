@@ -1263,8 +1263,9 @@ original does beside its pacing rate, and so sends about twice what the path car
 The BBR of this implementation makes the window the rate control:
 
 ```
-window    = bandwidth * (gain * min_rtt + allowance) + 3 packets
+window    = bandwidth * (gain * min_rtt + allowance) + 3 packets + held
 allowance = max(5 ms, min_rtt / 8) * share        0.1 <= share <= 1
+held      = min(largest acknowledgement - 2 packets, bandwidth * 25 ms) * share
 ```
 
 `bandwidth` is the largest delivery rate sample of the last 10 round trips, `min_rtt`
@@ -1277,7 +1278,14 @@ halves `share` and replaces the bandwidth estimate by what was delivered in that
 round trip, when that is lower. Round trips that lose 2 % or less bring `share` back,
 a 32nd per round trip. The allowance is a standing queue of at most that time at the
 bottleneck; it is what keeps the rate from sinking below the estimate when
-acknowledgements are delayed. The first window is 32 packets.
+acknowledgements are delayed. `held` is for a peer that acknowledges many packets at
+once, because it was asked to (the acknowledgement threshold of section 17), because
+its own pacer holds its acknowledgements back, or because the path groups them:
+`largest acknowledgement` is the most bytes that one ACK frame newly acknowledged in
+the last 10 round trips. What such a peer received and did not acknowledge yet counts
+as in flight, and a window without room for it waits for the peer's timer once per
+round trip; the delivery rate falls, and the estimate with it. The first window is 32
+packets.
 
 **Brutal** sends at a fixed target rate `R` and compensates loss instead of backing
 off:
@@ -1369,14 +1377,19 @@ below that which arrives from the peer, or a user's limit below it, is paced at
 65 536.
 
 **Acknowledgement threshold.** An endpoint MAY ask its peer to acknowledge only every
-n-th packet that asks for an acknowledgement (`ack_threshold`, 1 to 100; not set by
-default). It does so with the ACK_FREQUENCY frame of the QUIC acknowledgement
-frequency extension, which the QUIC library sends to a peer that announced
-`min_ack_delay` in its transport parameters; a peer that did not announce it is not
-asked and acknowledges as before. Nothing else in this document depends on it. The
-controllers above see acknowledgements in larger steps with it: the measurements of
-`bench/RESULTS.md` were made with 10, and nothing above that was measured with BBR,
-whose window allows only a few packets beyond what one round trip delivers.
+n-th packet that asks for an acknowledgement (`ack_threshold`, 1 to 100; this
+implementation asks for one per eleven packets by default, on both ends). It does so
+with the ACK_FREQUENCY frame of the QUIC acknowledgement frequency extension, which
+the QUIC library sends to a peer that announced `min_ack_delay` in its transport
+parameters; a peer that did not announce it is not asked and acknowledges as before. Nothing else in this document depends on it. The
+controllers above see acknowledgements in larger steps with it, and a controller
+whose window follows the delivery rate has to allow for them (`held` in the window of
+BBR above): without that, one acknowledgement per eleven packets left a download with
+15 % of a line of 20 Mbit/s that has a round trip of 4 ms, and with 32 % of one of
+5 Mbit/s with 10 ms. The measurements of `bench/RESULTS.md` were made with 10. A peer
+still acknowledges within its `max_ack_delay` (25 ms) and at once when packets
+arrive out of order, so below about 400 packets per second the threshold changes
+nothing.
 
 ## 18. Proxy layer constants
 

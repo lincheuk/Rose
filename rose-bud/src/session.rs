@@ -14,7 +14,7 @@ use crate::keys::{Deployment, ServerPublicKey, UserKey};
 use crate::listener::ServerShared;
 use crate::noise::{self, ClientHandshake, TrafficSecrets};
 use crate::packet::{self, BudCipher, Level};
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use quinn::crypto::{
     self as qcrypto, AeadKey, CryptoError, ExportKeyingMaterialError, HandshakeTokenKey, HeaderKey,
@@ -624,7 +624,11 @@ impl AeadKey for TokenAead {
     fn seal(&self, data: &mut Vec<u8>, additional_data: &[u8]) -> Result<(), CryptoError> {
         let tag = self
             .0
-            .encrypt_in_place_detached(&[0u8; 12].into(), additional_data, data)
+            .encrypt_inout_detached(
+                &[0u8; 12].into(),
+                additional_data,
+                data.as_mut_slice().into(),
+            )
             .map_err(|_| CryptoError)?;
         data.extend_from_slice(&tag);
         Ok(())
@@ -639,7 +643,7 @@ impl AeadKey for TokenAead {
         let (plain, tag) = data.split_at_mut(plain_len);
         let tag: &[u8; 16] = (&*tag).try_into().map_err(|_| CryptoError)?;
         self.0
-            .decrypt_in_place_detached(&[0u8; 12].into(), additional_data, plain, tag.into())
+            .decrypt_inout_detached(&[0u8; 12].into(), additional_data, plain.into(), tag.into())
             .map_err(|_| CryptoError)?;
         Ok(plain)
     }

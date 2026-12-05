@@ -17,9 +17,14 @@
 //! control, as in [`crate::congestion::Brutal`]:
 //!
 //! ```text
-//! window = bandwidth * (gain * min_rtt + allowance) + 3 packets
+//! window = bandwidth * (gain * min_rtt + allowance) + 3 packets + held
 //! allowance = max(5 ms, min_rtt / 8)
+//! held = min(largest acknowledgement of the last ten round trips - 2 packets,
+//!            bandwidth * 25 ms)
 //! ```
+//!
+//! (`allowance` and `held` are both multiplied by the share that loss leaves of them,
+//! see below.)
 //!
 //! quinn keeps about one window in flight, which makes it send at about
 //! `window / round-trip time`. The allowance is for everything that keeps bytes "in
@@ -30,6 +35,22 @@
 //! of at most that time at the bottleneck. Where the bottleneck cannot queue that much
 //! the allowance shows as loss; a round trip that loses more than a fifth of its bytes
 //! halves it (down to a tenth), and round trips with little loss bring it back.
+//!
+//! `held` is for a peer that acknowledges less often than every second packet: one
+//! that was asked to ([`crate::BudTransport::ack_eliciting_threshold`]), one whose
+//! pacer holds its acknowledgements back with its data, or a path that delivers them
+//! in groups. What such a peer has received and not yet acknowledged counts as in
+//! flight although it left the path, by up to what one acknowledgement covers. Without
+//! `held` a window of less than that waits for the peer's timer once per round trip,
+//! the delivery rate falls, and the window follows it down: measured with one
+//! acknowledgement per eleven packets, a download got 15 % of a line of 20 Mbit/s with
+//! a round trip of 4 ms and 32 % of one of 5 Mbit/s with 10 ms. It is taken from what
+//! the acknowledgements cover and not from the transport configuration, so that it is
+//! right for whatever the peer does; the bound of 25 ms, the longest a peer waits by
+//! its own timer, keeps one acknowledgement that follows a stall on the way back from
+//! opening the window by more. It shrinks and recovers with the allowance: what the
+//! peer really holds is not queued and loses nothing, so loss says that the
+//! acknowledgements were read wrongly.
 //!
 //! * **Bandwidth** is the maximum, over the last ten round trips, of delivery rate
 //!   samples taken as in BBR: bytes acknowledged between the sending of a packet and
@@ -54,8 +75,8 @@
 //! Differences from the BBR of the Internet drafts, all owed to the interface: there is
 //! no pacing rate (quinn's pacer follows the window), the Startup gain is the window
 //! gain 2 rather than the pacing gain 2.89, there is no separate recovery state, and
-//! acknowledgement aggregation is covered by the fixed allowance instead of a measured
-//! one.
+//! acknowledgement aggregation is measured as the size of the largest acknowledgement
+//! instead of the excess over the expected delivery.
 
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::RttEstimator;
@@ -92,6 +113,12 @@ const QUIET_LOSS: f64 = 0.02;
 const SLACK_PACKETS: u64 = 3;
 /// The window before the first bandwidth sample, in packets.
 const INITIAL_WINDOW_PACKETS: u64 = 32;
+/// An acknowledgement of up to this many packets is covered by the fixed allowance:
+/// QUIC acknowledges every second packet unasked.
+const UNASKED_ACK_PACKETS: u64 = 2;
+/// The most that `held` allows for, as a time at the estimated bandwidth: the longest
+/// a peer of this crate holds an acknowledgement back by its timer (`max_ack_delay`).
+const MAX_HELD_TIME: Duration = Duration::from_millis(25);
 /// The window never drops below this many packets.
 const MIN_WINDOW_PACKETS: u64 = 4;
 /// Fraction of a round trip's bytes that has to be lost before the loss is read as
@@ -132,10 +159,11 @@ struct Flight {
     app_limited: bool,
 }
 
-/// Maximum of the samples of the last [`BANDWIDTH_WINDOW`] round trips.
+/// Maximum of the samples of the last [`BANDWIDTH_WINDOW`] round trips: delivery rates
+/// in bytes per second, or sizes of acknowledgements in bytes.
 #[derive(Clone, Debug, Default)]
 struct MaxFilter {
-    /// `(round, bytes per second)`, values decreasing from front to back.
+    /// `(round, value)`, values decreasing from front to back.
     samples: VecDeque<(u64, f64)>,
 }
 
@@ -187,6 +215,10 @@ pub struct Bbr {
     sample: Option<Flight>,
     /// Smallest round-trip sample of the current batch.
     batch_rtt: Option<Duration>,
+    /// Bytes the current batch acknowledged.
+    batch_acked: u64,
+    /// The largest batch of the last round trips, in bytes.
+    largest_batch: MaxFilter,
 
     // Round trips.
     round: u64,
@@ -228,6 +260,8 @@ impl Bbr {
             app_limited: false,
             sample: None,
             batch_rtt: None,
+            batch_acked: 0,
+            largest_batch: MaxFilter::default(),
             round: 0,
             next_round_delivered: 0,
             round_acked: 0,
@@ -283,7 +317,20 @@ impl Bbr {
         }
         let slack = SLACK.max(min_rtt / SLACK_DIVISOR).as_secs_f64() * self.slack_share;
         let bytes = bandwidth * (gain * min_rtt.as_secs_f64() + slack);
-        Some((bytes as u64).saturating_add(SLACK_PACKETS * self.mtu))
+        Some(
+            (bytes as u64)
+                .saturating_add(SLACK_PACKETS * self.mtu)
+                .saturating_add(self.held(bandwidth)),
+        )
+    }
+
+    /// What the peer may have received without acknowledging it yet, going by the
+    /// acknowledgements of the last round trips. See the module documentation.
+    fn held(&self, bandwidth: f64) -> u64 {
+        let beyond =
+            (self.largest_batch.get() as u64).saturating_sub(UNASKED_ACK_PACKETS * self.mtu);
+        let held = (beyond as f64).min(bandwidth * MAX_HELD_TIME.as_secs_f64());
+        (held * self.slack_share) as u64
     }
 
     fn sent(&mut self, now: Instant) {
@@ -310,6 +357,7 @@ impl Bbr {
         self.delivered += bytes;
         self.delivered_time = now;
         self.round_acked += bytes;
+        self.batch_acked += bytes;
         self.app_limited = app_limited;
         let rtt = now.saturating_duration_since(sent);
         if self.batch_rtt.is_none_or(|best| rtt < best) {
@@ -345,6 +393,10 @@ impl Bbr {
         self.idle = in_flight == 0;
         if let Some(rtt) = self.batch_rtt.take() {
             self.update_min_rtt(now, rtt);
+        }
+        let batch = std::mem::take(&mut self.batch_acked);
+        if batch > 0 {
+            self.largest_batch.update(self.round, batch as f64);
         }
         let mut round_start = false;
         if let Some(flight) = self.sample.take() {
@@ -388,6 +440,7 @@ impl Bbr {
         self.round += 1;
         self.next_round_delivered = self.delivered;
         self.bandwidth.expire(self.round);
+        self.largest_batch.expire(self.round);
 
         // A round trip that lost this much was sent faster than the path carries.
         let total = self.round_acked + self.round_lost;

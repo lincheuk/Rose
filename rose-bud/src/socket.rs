@@ -8,7 +8,7 @@
 use crate::congestion::PathKick;
 use crate::hop::{Hop, HopShared, random_below};
 use crate::mask::{Mask, Shape};
-use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
+use quinn::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -77,6 +77,12 @@ struct Ready {
 }
 
 /// Batches read from one socket before the others get their turn.
+/// Whether a read that returns fewer datagrams than it had room for has emptied the
+/// socket. True where quinn-udp reads with `recvmmsg` and the runtime is told about
+/// every arrival (epoll, edge-triggered); elsewhere a read takes one datagram at a
+/// time and says nothing about the rest.
+const SHORT_BATCH_EMPTIES: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 const READ_STREAK: u32 = 16;
 
 impl Ready {
@@ -535,9 +541,27 @@ impl BudSocket {
         meta: &mut [RecvMeta],
     ) -> io::Result<usize> {
         let port = &self.ports[index];
-        let count = port.io.try_io(Interest::READABLE, || {
-            port.state.recv((&port.io).into(), bufs, meta)
-        })?;
+        // quinn reads until a socket says that nothing is left, which at rates where
+        // datagrams arrive one by one is a second system call for every datagram, to
+        // learn nothing. Where a batch is read with one call (`recvmmsg`), a batch
+        // that comes back short already says it: the kernel stopped because the
+        // queue was empty. The read then ends like one that found nothing, which is
+        // what makes tokio forget the readiness it took note of *before* the read; a
+        // datagram that arrives later is reported anew.
+        let capacity = bufs.len().min(meta.len()).min(BATCH_SIZE);
+        let mut emptied = None;
+        let read = port.io.try_io(Interest::READABLE, || {
+            let count = port.state.recv((&port.io).into(), bufs, meta)?;
+            if SHORT_BATCH_EMPTIES && count < capacity {
+                emptied = Some(count);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(count)
+        });
+        let count = match emptied {
+            Some(count) => count,
+            None => read?,
+        };
         for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
             self.accept(index, buf, meta);
         }

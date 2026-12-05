@@ -81,6 +81,44 @@ fn packet_protection_round_trip_and_tampering() {
     assert_ne!(a, b);
 }
 
+/// Sealed packets of many lengths, pinned as a digest for each cipher: what a peer built
+/// from another version of the AEAD crates has to produce too.
+#[test]
+fn packet_protection_known_answers() {
+    // Lengths around the block size, around the widths at which a GHASH or Poly1305
+    // implementation starts to take several blocks per step, and a full packet.
+    const LENGTHS: [usize; 14] = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 1184, 1452];
+    let digest = |cipher| {
+        let key = BudPacketKey::new(cipher, &[1u8; 32]);
+        let mut all = Vec::new();
+        for (index, len) in LENGTHS.into_iter().enumerate() {
+            let header: Vec<u8> = (0..index as u8).collect();
+            let mut packet: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
+            let plain = packet.clone();
+            let tag = key.seal(1 << (index * 4), &header, &mut packet);
+            packet.extend_from_slice(&tag);
+            all.extend_from_slice(&packet);
+            assert_eq!(
+                key.open(1 << (index * 4), &header, &mut packet).ok(),
+                Some(len)
+            );
+            assert_eq!(packet[..len], plain[..]);
+        }
+        let hash = crypto::hash(&[&all]);
+        hash.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    assert_eq!(
+        digest(BudCipher::Aes128Gcm),
+        "fdfa6302661a7db00971b90184b80b54e22f50ad75b3cb616d06c95de16a2504"
+    );
+    assert_eq!(
+        digest(BudCipher::ChaCha20Poly1305),
+        "28b811eae2407a53443412f6c39ef70376ff06beefa8fbce250bc59ecbfb09d4"
+    );
+}
+
 #[test]
 fn usage_limits() {
     let aes = BudPacketKey::new(BudCipher::Aes128Gcm, &[1u8; 32]);

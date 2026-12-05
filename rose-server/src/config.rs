@@ -2245,7 +2245,10 @@ mod tests {
         let user_key = rose_bud::UserKey::generate().to_base64();
         let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
 
-        assert_eq!(bud_options("").transport.ack_eliciting_threshold, None);
+        assert_eq!(
+            bud_options("").transport.ack_eliciting_threshold,
+            Some(rose_bud::DEFAULT_ACK_THRESHOLD)
+        );
         let cfg = bud_options(r#", "ack_threshold": 10"#);
         assert_eq!(cfg.transport.ack_eliciting_threshold, Some(10));
         for option in [

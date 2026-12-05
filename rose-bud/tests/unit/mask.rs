@@ -49,7 +49,8 @@ fn coverage_of_the_mask() {
     assert!(mask.mask(&mut wire));
     assert_eq!(wire[1184..], plain[1184..]);
     let mut reference = plain[..1184].to_vec();
-    let mut ctr = ctr::Ctr128BE::<Aes128>::new((&[0x42u8; 16]).into(), plain[1184..].into());
+    let start: &[u8; 16] = plain[1184..].try_into().unwrap();
+    let mut ctr = ctr::Ctr128BE::<Aes128>::new((&[0x42u8; 16]).into(), start.into());
     ctr.apply_keystream(&mut reference);
     assert_eq!(wire[..1184], reference[..]);
     // Both shapes share the first keystream block, which is how the receiver can tell

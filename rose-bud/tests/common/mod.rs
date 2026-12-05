@@ -429,7 +429,7 @@ impl Lcg {
 /// but BLAKE2s and AES.
 pub mod spec {
     use aes::Aes128;
-    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
     use blake2::{Blake2s256, Digest};
 
     pub const VERSION: u32 = 0x4275_6401;
@@ -471,7 +471,7 @@ pub mod spec {
         let mut counter = u128::from_be_bytes(sample.try_into().unwrap());
         let mut out = Vec::with_capacity(len + 16);
         while out.len() < len {
-            let mut block = counter.to_be_bytes().into();
+            let mut block = aes::Block::from(counter.to_be_bytes());
             cipher.encrypt_block(&mut block);
             out.extend_from_slice(&block);
             counter = counter.wrapping_add(1);
