@@ -117,10 +117,13 @@ impl Path {
             self.controller.end_acks(now, self.in_flight);
         }
 
-        // quinn's pacer: 1.25 windows per smoothed round trip.
+        // quinn's pacer: 1.25 windows per smoothed round trip, and no more saved up
+        // than the window's share of 2 ms, at least 10 and at most 256 packets.
         let window = self.controller.window();
-        self.budget += 1.25 * window as f64 / self.smoothed_rtt.as_secs_f64() * STEP.as_secs_f64();
-        self.budget = self.budget.min((window as f64).max(10.0 * PACKET as f64));
+        let per_second = window as f64 / self.smoothed_rtt.as_secs_f64();
+        self.budget += 1.25 * per_second * STEP.as_secs_f64();
+        let burst = (per_second * 0.002).clamp(10.0 * PACKET as f64, 256.0 * PACKET as f64);
+        self.budget = self.budget.min(burst);
         let mut sent_any = false;
         while !self.paused && self.in_flight + PACKET <= window && self.budget >= PACKET as f64 {
             self.budget -= PACKET as f64;

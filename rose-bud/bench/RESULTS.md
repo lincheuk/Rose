@@ -331,6 +331,24 @@ For reference at `87ae123`, same conditions: hy2-official-bbr 28.7 % (download) 
 44.7 % (upload) at 100 Mbit/s, 879 and 669 Mbit/s on the unlimited link;
 rose-snell-bbr 2.1 % and 11.0 %, 2648 and 2117 Mbit/s.
 
+Other round trips, `bud-bbr` at `e1085ac`, single runs of 30 s (Mbit/s over seconds
+5 to 30, core, s/GB):
+
+| Link, direction | 4 ms | 100 ms |
+|---|---|---|
+| 100 Mbit/s, download | 95.2, 5.4 %, 4.5 | 93.3, 5.6 %, 4.9 |
+| 100 Mbit/s, upload | 94.7, 18.6 %, 16.0 | 93.1, 18.4 %, 16.5 |
+| 1 Gbit/s, download | 932.2, 26.2 %, 2.3 | 887.2, 29.3 %, 2.7 |
+| 1 Gbit/s, upload | 910.8, 85.7 %, 7.5 | 861.5, 75.6 %, 7.3 |
+
+Every run of 30 s has two measurements of the round trip (ProbeRTT) in it. At
+100 Mbit/s the second with one carried 81 Mbit/s at 4 ms and 58 to 66 Mbit/s at
+100 ms, against 96 in the others: about 0.15 s and 0.3 to 0.4 s of the link per ten
+seconds. The link's queue dropped nothing after the start in any row; the two
+100 ms rows at 100 Mbit/s lost 519 and 383 packets to it in Startup. In the 1 Gbit/s
+rows the link emulator itself stood still at times (1 to 3.5 % of the run, and its
+entry queue overflowed in the two 100 ms rows), so their rates are a lower bound.
+
 ## Limits
 
 * Emulated link in one VM: no real network, no reordering, no cross traffic, IPv4 only.
