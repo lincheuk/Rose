@@ -1412,6 +1412,13 @@ fn bud_config(
             ));
         }
     }
+    if let Some(threshold) = opt_u64(obj, "ack_threshold", path)? {
+        let max = u64::from(rose_bud::MAX_ACK_THRESHOLD);
+        if !(1..=max).contains(&threshold) {
+            return Err(format!("{path}.ack_threshold: {threshold} is out of range (1 to {max})"));
+        }
+        cfg.transport.ack_eliciting_threshold = Some(threshold as u32);
+    }
     if let Some(secs) = opt_u64(obj, "idle_timeout_secs", path)? {
         let idle = Duration::from_secs(secs);
         if secs < BUD_MIN_IDLE_TIMEOUT_SECS || rose_bud::quinn::IdleTimeout::try_from(idle).is_err()
@@ -1718,6 +1725,7 @@ fn validate_inbound_keys(
             "max_send_mbps",
             "recv_mbps",
             "hop_ports",
+            "ack_threshold",
             "idle_timeout_secs",
             "udp",
             "zero_rtt",
@@ -2219,6 +2227,26 @@ mod tests {
         // 1023 more ports and the inbound's own make 1024.
         let raw = bud_inbound(&private_key, &format!(r#"{users}, "hop_ports": "20000-21022""#));
         assert!(load_str(&raw).is_ok());
+    }
+
+    #[test]
+    fn bud_inbound_takes_an_acknowledgement_threshold() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+
+        assert_eq!(bud_options("").transport.ack_eliciting_threshold, None);
+        let cfg = bud_options(r#", "ack_threshold": 10"#);
+        assert_eq!(cfg.transport.ack_eliciting_threshold, Some(10));
+        for option in [
+            r#""ack_threshold": 0"#,
+            r#""ack_threshold": 101"#,
+            r#""ack_threshold": "10""#,
+        ] {
+            let raw = bud_inbound(&private_key, &format!("{users}, {option}"));
+            let message = load_str(&raw).err().expect("config must be rejected");
+            assert!(message.contains(".ack_threshold:"), "{option}: {message}");
+        }
     }
 
     /// Typing mistakes must not silently turn an option off.

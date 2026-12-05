@@ -1263,6 +1263,31 @@ A declared rate above what the path carries is not corrected: the sender loses t
 excess at the bottleneck, reads it as loss, and raises its pacing rate up to
 `R / 0.8`.
 
+What bounds such a sender is the receiver's flow control, so the receive windows
+towards a declared rate are smaller than otherwise: 8 MiB per stream and 20 MiB per
+connection, the values of Hysteria, instead of 16 and 128 MiB. A client uses them
+when it declares a receive rate, a server when its controller is Brutal (it is not
+told which controller a client sends with). Every lost packet leaves a hole in a
+stream until its retransmission arrives, and data behind a hole counts against the
+window without being read. A sender that loses a tenth of its packets and does not
+slow down therefore uses a window up; with 8 MiB it then waits for the receiver and
+the queue at the bottleneck gets room. Measured with a rate declared at the link's
+100 Mbit/s and a round trip of 150 ms: 1 % of the packets dropped at the bottleneck
+instead of 10 %, datagrams in the same tunnel 15 to 35 ms faster and 1 % of them lost
+instead of 5 to 8 %, the same goodput. At 30 ms the windows are not reached and
+change nothing.
+
+With the larger windows there is a second effect, which is why the smaller ones are
+not left to choice: the QUIC library keeps at most 1024 separate pieces of a stream
+that wait for a hole to be filled, and closes the connection with an internal error
+("too many gaps in stream buffer") when one more arrives. At 100 Mbit/s, 150 ms and
+a declared rate at the link's, 5 of 12 downloads ended that way after 18 to 22
+seconds with 16 MiB per stream, none of 30 with 8 MiB. Windows set by hand
+(`--receive-window`, the fields of `BudTransport`) are used as given; whoever raises
+them towards a Brutal sender should declare a rate the path carries. A sender that
+answers loss (BBR, Cubic) was not seen to get there: 12 downloads with BBR at 10 and
+15 % random loss, six with each pair of windows, all completed.
+
 The target rate:
 
 * Server: the receive rate in the client's hello, lowered to the server-wide limit
@@ -1304,8 +1329,8 @@ below that which arrives from the peer, or a user's limit below it, is paced at
 | datagram queue | 75 ms at the current rate, at least 32 datagrams |
 | request timeout | 10 s |
 | time for the confirmation of a first flight | 10 s (default) |
-| stream receive window | 16 MiB (default; at most 16 MiB, section 5.7) |
-| connection receive window | 128 MiB (default) |
+| stream receive window | 16 MiB (default; at most 16 MiB, section 5.7); 8 MiB towards a declared rate (section 17) |
+| connection receive window | 128 MiB (default); 20 MiB towards a declared rate |
 | idle timeout | 180 s (default, both sides; the lower one applies) |
 | client keep-alive | 15 to 25 s, drawn once per connection |
 | client gives up a silent server | after 15 s of sending without an answer (default) |

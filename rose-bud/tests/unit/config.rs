@@ -77,3 +77,41 @@ fn a_few_stalled_streams_do_not_use_up_the_connection_window() {
         assert!(transport.send_window >= 4 * stream);
     }
 }
+
+#[test]
+fn windows_towards_a_declared_rate_are_those_of_hysteria() {
+    let capped = BudTransport::client_default().towards_declared_rate();
+    assert_eq!(capped.stream_receive_window, 8 << 20);
+    assert_eq!(capped.receive_window, 20 << 20);
+    // A server may offer them to 0-RTT clients.
+    let server = BudTransport::server_default().towards_declared_rate();
+    assert!(server.validate_server().is_ok());
+    assert_eq!(
+        server.stream_receive_window,
+        DECLARED_RATE_STREAM_RECEIVE_WINDOW
+    );
+
+    // Smaller windows stay, and the cap can be switched off.
+    let mut small = BudTransport::client_default();
+    (small.stream_receive_window, small.receive_window) = (4 << 20, 16 << 20);
+    let small = small.towards_declared_rate();
+    assert_eq!(
+        (small.stream_receive_window, small.receive_window),
+        (4 << 20, 16 << 20)
+    );
+    let mut free = BudTransport::client_default();
+    free.cap_windows_for_declared_rates = false;
+    let free = free.towards_declared_rate();
+    assert_eq!(
+        (free.stream_receive_window, free.receive_window),
+        (16 << 20, 128 << 20)
+    );
+}
+
+#[test]
+fn an_acknowledgement_threshold_builds() {
+    let mut transport = BudTransport::server_default();
+    transport.ack_eliciting_threshold = Some(10);
+    assert!(transport.build().is_ok());
+    assert!(format!("{transport:?}").contains("ack_eliciting_threshold: Some(10)"));
+}

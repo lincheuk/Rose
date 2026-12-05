@@ -6,8 +6,8 @@
 use crate::protocol::MAX_PADDING;
 use crate::socks5::{Socks5Options, serve_socks5};
 use crate::{
-    BudCipher, BudClient, BudClientConfig, CongestionControl, HopConfig, MIN_BRUTAL_RATE, PortSet,
-    QuicPolicy, ServerKeys, ServerPublicKey, TunnelFailure, UserKey,
+    BudCipher, BudClient, BudClientConfig, CongestionControl, HopConfig, MAX_ACK_THRESHOLD,
+    MIN_BRUTAL_RATE, PortSet, QuicPolicy, ServerKeys, ServerPublicKey, TunnelFailure, UserKey,
 };
 use rose_core::Endpoint;
 use std::io::Write as _;
@@ -40,6 +40,11 @@ Options:
   --fast-open             answer SOCKS5 CONNECT before the server reported on the destination
   --cipher NAME           packet cipher: aes or chacha (default: by CPU support)
   --padding N             pad requests with up to N random bytes (default 0, at most 4096)
+  --receive-window S,C    receive windows in MiB, per stream and for the connection:
+                          what the server may have on its way to this client at once
+                          (default 16,128, and 8,20 with --down-mbps)
+  --ack-threshold N       let the server acknowledge once per N + 1 packets instead of
+                          every second one (1 to 100; saves CPU on uploads)
 
 keygen prints a fresh server key pair and a fresh user key.
 pubkey prints the public key that belongs to a server's private key.";
@@ -87,6 +92,26 @@ fn parse_endpoint(text: &str) -> Result<(Endpoint, PortSet), String> {
         return Err(format!("{text}: empty host"));
     }
     Ok((Endpoint::new(host, ports.first()), ports))
+}
+
+/// Parses `--receive-window`: `STREAM,CONNECTION` in MiB, into bytes.
+fn parse_windows(text: &str) -> Result<(u32, u32), String> {
+    let mib = |part: &str| match part.trim().parse::<u32>() {
+        Ok(mib @ 1..=2048) => Ok(mib << 20),
+        _ => Err(format!(
+            "--receive-window {text}: expected STREAM,CONNECTION in MiB, each between 1 and 2048"
+        )),
+    };
+    let (stream, connection) = text
+        .split_once(',')
+        .ok_or_else(|| format!("--receive-window {text}: expected STREAM,CONNECTION in MiB"))?;
+    let (stream, connection) = (mib(stream)?, mib(connection)?);
+    if connection < stream {
+        return Err(format!(
+            "--receive-window {text}: the connection's window is below the stream's"
+        ));
+    }
+    Ok((stream, connection))
 }
 
 /// The shortest time on one port the command line accepts.
@@ -205,6 +230,7 @@ fn parse_client_options(
     let (mut congestion, mut up, mut down, mut quic) = (CongestionControl::default(), 0, 0, None);
     let (mut zero_rtt, mut cipher, mut padding) = (true, None, 0u16);
     let (mut hop_interval, mut hop_silence) = (None, None);
+    let (mut windows, mut ack_threshold) = (None, None);
     let mut socks = Socks5Options::default();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -266,6 +292,13 @@ fn parse_client_options(
                     return Err(format!("--padding: at most {MAX_PADDING}"));
                 }
             }
+            "--receive-window" => windows = Some(parse_windows(&value()?)?),
+            "--ack-threshold" => {
+                ack_threshold = match value()?.parse::<u32>() {
+                    Ok(threshold @ 1..=MAX_ACK_THRESHOLD) => Some(threshold),
+                    _ => return Err(format!("--ack-threshold: 1 to {MAX_ACK_THRESHOLD}")),
+                }
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -278,6 +311,12 @@ fn parse_client_options(
         .with_zero_rtt(zero_rtt);
     config.quic = quic;
     config.request_padding = padding;
+    if let Some((stream, connection)) = windows {
+        config.transport.stream_receive_window = stream;
+        config.transport.receive_window = connection;
+        config.transport.cap_windows_for_declared_rates = false;
+    }
+    config.transport.ack_eliciting_threshold = ack_threshold;
     if ports.len() > 1 {
         let mut hop = HopConfig::new(ports);
         if let Some(interval) = hop_interval {
@@ -330,9 +369,11 @@ pub fn pubkey(private_key: &str) -> Result<String, String> {
 /// established. `suppressed` is the number of failures since the last line that were
 /// not reported.
 fn failure_line(name: &str, failure: &TunnelFailure, suppressed: u64) -> String {
-    let mut line = match failure.server {
-        Some(server) => format!("{name}: no connection to the server at {server}: "),
-        None => format!("{name}: no connection to the server: "),
+    let mut line = match (failure.lost, failure.server) {
+        (true, Some(server)) => format!("{name}: lost the connection to the server at {server}: "),
+        (true, None) => format!("{name}: lost the connection to the server: "),
+        (false, Some(server)) => format!("{name}: no connection to the server at {server}: "),
+        (false, None) => format!("{name}: no connection to the server: "),
     };
     line.push_str(&failure.reason);
     if failure.timed_out && failure.ports > 1 {
@@ -352,8 +393,8 @@ fn failure_line(name: &str, failure: &TunnelFailure, suppressed: u64) -> String 
     line
 }
 
-/// Reports outer connections that could not be established on standard error, at most
-/// once per [`REPORT_INTERVAL`]. Without this a wrong key shows as nothing but SOCKS5
+/// Reports outer connections that could not be established, and established ones that
+/// broke, on standard error, at most once per [`REPORT_INTERVAL`]. Without this a wrong key shows as nothing but SOCKS5
 /// clients that are refused one by one.
 fn report_failures(name: &str, client: &BudClient) {
     let name = name.to_owned();

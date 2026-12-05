@@ -335,6 +335,11 @@ impl<D: Dialer + 'static> BudServer<D> {
             .clone();
         let mut listener = BudListenerConfig::new(config.keys.clone(), users);
         listener.transport = config.transport.clone();
+        if config.congestion == CongestionControl::Brutal {
+            // Clients of a Brutal server usually send with Brutal too, at a rate of
+            // their own choosing; the server is not told which controller they run.
+            listener.transport = listener.transport.towards_declared_rate();
+        }
         if listener.transport.congestion.is_none() {
             listener.transport.congestion = Some(match config.congestion {
                 CongestionControl::Cubic => cubic_factory(),

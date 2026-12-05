@@ -17,6 +17,9 @@
 #               brutal, burst, compete and ceiling (default 1)
 #   BRUTAL_ROWS which groups of rows the brutal part runs
 #               (default "exact bidir link outside")
+#   BRUTAL_SWAP 0 leaves out the runs of the groups link and outside with
+#               larger receive windows (default 1; 0 is for a bud-client
+#               without --receive-window)
 #   SESSION     session name (default matrix-<timestamp>). Give the name of an
 #               earlier run together with its output file to add parts to it:
 #               the summary is rebuilt from every row of the session.
@@ -79,6 +82,7 @@ REPS="${REPS:-2}"
 EXTRA_REPS="${EXTRA_REPS:-1}"
 PARTS="${PARTS:-throughput cpu upload cold udp overhead}"
 BRUTAL_ROWS="${BRUTAL_ROWS:-exact bidir link outside}"
+BRUTAL_SWAP="${BRUTAL_SWAP:-1}"
 
 # A missing binary would otherwise only show up as failed runs at the end.
 if ! "$HERE/bench.py" check --adapters "$ADAPTERS"; then
@@ -155,18 +159,25 @@ for part in $PARTS; do
                 run --tag brutal --rate 100 --duration 26 --warmup 10 --warmup-rtts 100 \
                     --reps "$EXTRA_REPS" --adapters "$1" "${@:2}"
             }
-            # The same, and once more for official Hysteria alone with Bud's
-            # receive windows (16 MB per stream, 128 MB per connection, see
-            # rose-bud/src/config.rs) in place of its own 8 and 20 MB. Where
+            # The same, and once more for each implementation alone with larger
+            # receive windows: 16 MiB per stream and 128 MiB per connection,
+            # what Bud gives a connection without a declared rate
+            # (rose-bud/src/config.rs), in place of the 8 and 20 MiB that
+            # Hysteria uses and that Bud uses towards a declared rate. Where
             # the declared rate is at or above what the path carries, the
-            # windows decide how much a Brutal sender offers; only with
-            # equal ones do the two implementations face the same limit.
-            # Those runs form rows of their own (`hy_..._window=` in the
-            # extra column).
+            # windows decide how much a Brutal sender offers, and with the
+            # large ones a receiver can end up with more pieces of a stream
+            # than its QUIC library keeps: such runs fail with a closed
+            # connection, which is the point of showing them. Those runs form
+            # rows of their own (`hy_..._window=` or `bud_extra=` in the extra
+            # column).
+            bud="$(keep '^bud-brutal$')"
             brutal_equal_windows() {
                 brutal "$@"
+                [ "$BRUTAL_SWAP" != 0 ] || return 0
                 brutal "$official" "${@:2}" \
                     --var hy_stream_window=16777216 --var hy_conn_window=134217728
+                brutal "$bud" "${@:2}" --var "bud_extra=--receive-window 16,128"
             }
             for rows in $BRUTAL_ROWS; do
                 case "$rows" in

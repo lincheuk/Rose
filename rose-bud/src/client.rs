@@ -206,7 +206,8 @@ impl BudClientConfig {
     }
 }
 
-/// Why an outer connection could not be established; see [`BudClient::failures`].
+/// Why an outer connection could not be established, or why an established one broke;
+/// see [`BudClient::failures`].
 #[derive(Clone, Debug)]
 pub struct TunnelFailure {
     /// The address that was tried, when the server's name could be resolved.
@@ -221,6 +222,10 @@ pub struct TunnelFailure {
     /// How many ports of the server the attempt sent to: 1 unless the client has a
     /// port set, 0 when nothing was sent.
     pub ports: u32,
+    /// The connection was established and broke later, by an error of the transport
+    /// or because the server went silent; everything it carried ended with it. `false`
+    /// for an attempt that never got its handshake through.
+    pub lost: bool,
 }
 
 /// Progress of a tunnel's handshake.
@@ -284,6 +289,18 @@ impl Shared {
             timed_out: matches!(error, Error::HandshakeTimeout),
             reason: error.to_string(),
             ports,
+            lost: false,
+        }));
+    }
+
+    /// Records a connection that broke after its handshake had completed.
+    fn lost(&self, server: SocketAddr, error: &quinn::ConnectionError) {
+        self.failures.send_replace(Some(TunnelFailure {
+            server: Some(server),
+            timed_out: false,
+            reason: error.to_string(),
+            ports: 1,
+            lost: true,
         }));
     }
 
@@ -435,11 +452,22 @@ impl Tunnel {
         });
 
         // Death notice, so that the next request opens a new tunnel.
-        let this = self.clone();
+        let (this, shared_) = (self.clone(), shared.clone());
         tokio::spawn(async move {
-            this.connection.closed().await;
+            let reason = this.connection.closed().await;
             this.dead.store(true, Ordering::Release);
             this.release_endpoint();
+            // A tunnel that this side closed, or that the server closed in good order,
+            // needs no word. One that broke does: its streams end with it, and without
+            // a report nothing says why.
+            if !matches!(
+                reason,
+                quinn::ConnectionError::LocallyClosed
+                    | quinn::ConnectionError::ApplicationClosed(_)
+            ) && matches!(*this.phase.borrow(), Phase::Established { .. })
+            {
+                shared_.lost(this.connection.remote_address(), &reason);
+            }
         });
     }
 
@@ -888,6 +916,10 @@ impl Inner {
             }
         };
         let mut transport = config.transport.clone();
+        if config.down_rate > 0 {
+            // The server may send at the rate declared here, whatever gets lost.
+            transport = transport.towards_declared_rate();
+        }
         let mut brutal = None;
         if transport.congestion.is_none() {
             transport.congestion = Some(match config.congestion {
@@ -1193,8 +1225,9 @@ impl BudClient {
             .and_then(|tunnel| tunnel.hop.as_ref().map(|hop| hop.stats()))
     }
 
-    /// Reports every outer connection that could not be established: the value changes
-    /// with each failure and holds the latest one.
+    /// Reports every outer connection that could not be established and every
+    /// established one that broke: the value changes with each failure and holds the
+    /// latest one.
     ///
     /// Requests fail with the same error; this is for telling the operator, who
     /// otherwise only sees requests fail one by one.

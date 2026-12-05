@@ -377,3 +377,25 @@ async fn ipv6_loopback_if_available() {
     client.connection.close(0u32.into(), b"");
     within("server task", server).await.expect("server task");
 }
+
+/// How often a client was asked for another acknowledgement frequency while it
+/// exchanged `len` bytes with a server that has the given threshold.
+async fn frequency_requests(threshold: Option<u32>, len: usize) -> u64 {
+    let server = EchoServer::start_with(|config| {
+        config.transport.ack_eliciting_threshold = threshold;
+    });
+    let client = connect(server.client_config(server.addr)).await;
+    let data = pattern(len, 7);
+    assert_eq!(echo(&client.connection, &data).await, data);
+    client.connection.stats().frame_rx.ack_frequency
+}
+
+/// The threshold reaches the peer as an ACK_FREQUENCY frame, and only when it is set.
+/// What the peer then saves in acknowledgements depends on how packets arrive (on
+/// loopback they come in batches that are acknowledged once each anyway), so that is
+/// measured on a paced link by the benchmark and not here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_threshold_is_sent_to_the_peer() {
+    assert_eq!(frequency_requests(None, 256 << 10).await, 0);
+    assert!(frequency_requests(Some(10), 256 << 10).await >= 1);
+}

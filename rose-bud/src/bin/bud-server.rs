@@ -2,8 +2,8 @@
 
 use rose_bud::rose_core::Endpoint;
 use rose_bud::{
-    BudServer, BudServerConfig, BudUser, CongestionControl, MIN_BRUTAL_RATE, PortSet, QuicPolicy,
-    ServerKeys, UserKey,
+    BudServer, BudServerConfig, BudUser, CongestionControl, MAX_ACK_THRESHOLD, MIN_BRUTAL_RATE,
+    PortSet, QuicPolicy, ServerKeys, UserKey,
 };
 use std::process::ExitCode;
 
@@ -26,6 +26,8 @@ Options:
   --recv-mbps N             the server's receive rate announced to clients, in Mbit/s
                             (at least 0.525)
   --quic-advice POLICY      advice to clients on QUIC to port 443: auto, block or tunnel
+  --ack-threshold N         let clients acknowledge once per N + 1 packets instead of
+                            every second one (1 to 100; saves CPU on downloads)
   --no-udp                  do not relay UDP
   --no-zero-rtt             do not accept requests in the first flight";
 
@@ -67,6 +69,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
     let (mut keys, mut users) = (None, Vec::new());
     let (mut congestion, mut max_send, mut recv) = (CongestionControl::default(), None, 0);
     let (mut udp, mut zero_rtt, mut advice) = (true, true, QuicPolicy::Auto);
+    let mut ack_threshold = None;
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -106,6 +109,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
                     .parse()
                     .map_err(|e| format!("--quic-advice: {e}"))?
             }
+            "--ack-threshold" => {
+                ack_threshold = match value()?.parse::<u32>() {
+                    Ok(threshold @ 1..=MAX_ACK_THRESHOLD) => Some(threshold),
+                    _ => return Err(format!("--ack-threshold: 1 to {MAX_ACK_THRESHOLD}")),
+                }
+            }
             "--no-udp" => udp = false,
             "--no-zero-rtt" => zero_rtt = false,
             other => return Err(format!("unknown option {other}")),
@@ -120,14 +129,16 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
             "bud-server: warning: --max-send-mbps has no effect with --congestion {congestion}"
         );
     }
-    Ok(BudServerConfig::new(listen, keys, users)
+    let mut config = BudServerConfig::new(listen, keys, users)
         .with_hop_ports(hop_ports)
         .with_congestion(congestion)
         .with_max_send_rate(max_send)
         .with_recv_rate(recv)
         .with_udp_enabled(udp)
         .with_accept_zero_rtt(zero_rtt)
-        .with_quic_advice(advice))
+        .with_quic_advice(advice);
+    config.transport.ack_eliciting_threshold = ack_threshold;
+    Ok(config)
 }
 
 async fn run(config: BudServerConfig) -> Result<(), String> {

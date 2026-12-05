@@ -279,6 +279,7 @@ fn failures_are_reported_with_what_to_check() {
         timed_out: true,
         reason: "handshake timed out".into(),
         ports: 1,
+        lost: false,
     };
     let line = failure_line("bud-client", &timeout, 0);
     assert!(line.starts_with("bud-client: no connection to the server at 192.0.2.1:443: "));
@@ -290,11 +291,23 @@ fn failures_are_reported_with_what_to_check() {
         timed_out: false,
         reason: "failed to lookup address".into(),
         ports: 0,
+        lost: false,
     };
     let line = failure_line("rose bud", &other, 3);
     assert_eq!(
         line,
         "rose bud: no connection to the server: failed to lookup address [3 more since the last report]"
+    );
+    let lost = TunnelFailure {
+        server: Some("192.0.2.1:443".parse().unwrap()),
+        timed_out: false,
+        reason: "too many gaps in stream buffer".into(),
+        ports: 1,
+        lost: true,
+    };
+    assert_eq!(
+        failure_line("bud-client", &lost, 0),
+        "bud-client: lost the connection to the server at 192.0.2.1:443: too many gaps in stream buffer"
     );
 }
 
@@ -399,10 +412,48 @@ fn a_timeout_names_the_number_of_ports_tried() {
         timed_out: true,
         reason: "handshake timed out".into(),
         ports: 3,
+        lost: false,
     };
     let line = failure_line("bud-client", &failure, 0);
     assert!(
         line.contains("handshake timed out on any of the 3 ports tried"),
         "{line}"
     );
+}
+
+#[test]
+fn the_receive_windows_are_parsed() {
+    let options = hopping("h:443", &[]).unwrap();
+    assert_eq!(options.config.transport.stream_receive_window, 16 << 20);
+    assert_eq!(options.config.transport.receive_window, 128 << 20);
+    assert!(options.config.transport.cap_windows_for_declared_rates);
+    let options = hopping("h:443", &["--receive-window", "8,20"]).unwrap();
+    assert_eq!(options.config.transport.stream_receive_window, 8 << 20);
+    assert_eq!(options.config.transport.receive_window, 20 << 20);
+    // Windows that were asked for are not lowered for a declared rate.
+    let options = hopping(
+        "h:443",
+        &["--receive-window", "16,128", "--down-mbps", "50"],
+    )
+    .unwrap();
+    assert!(!options.config.transport.cap_windows_for_declared_rates);
+    for bad in ["8", "8,", "0,20", "20,8", "8,4096", "a,b", "8,20,30"] {
+        let error = hopping("h:443", &["--receive-window", bad]).unwrap_err();
+        assert!(error.contains("--receive-window"), "{bad}: {error}");
+    }
+    assert!(
+        usage("bud-client", "bud-client keygen", "bud-client pubkey").contains("--receive-window")
+    );
+}
+
+#[test]
+fn the_acknowledgement_threshold_is_parsed() {
+    let options = hopping("h:443", &[]).unwrap();
+    assert_eq!(options.config.transport.ack_eliciting_threshold, None);
+    let options = hopping("h:443", &["--ack-threshold", "10"]).unwrap();
+    assert_eq!(options.config.transport.ack_eliciting_threshold, Some(10));
+    for bad in ["0", "101", "-1", "ten"] {
+        let error = hopping("h:443", &["--ack-threshold", bad]).unwrap_err();
+        assert!(error.contains("--ack-threshold"), "{bad}: {error}");
+    }
 }

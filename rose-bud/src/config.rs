@@ -2,7 +2,7 @@
 
 use crate::{Error, Result};
 use quinn::congestion::ControllerFactory;
-use quinn::{IdleTimeout, TransportConfig, VarInt};
+use quinn::{AckFrequencyConfig, IdleTimeout, TransportConfig, VarInt};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +36,18 @@ pub const ZERO_RTT_STREAM_WINDOW_FACTOR: u32 = 8;
 pub const ZERO_RTT_MAX_BIDI_STREAMS: u32 = 64;
 /// `max_datagram_frame_size` a client assumes before the handshake completes.
 pub const ZERO_RTT_MAX_DATAGRAM_FRAME: u32 = 1200;
+
+/// Largest [`BudTransport::ack_eliciting_threshold`] the command lines and `rose-server`
+/// accept. A peer acknowledges within its `max_ack_delay` (25 ms) whatever the
+/// threshold, so higher values change little above a few thousand packets per second
+/// and nothing below.
+pub const MAX_ACK_THRESHOLD: u32 = 100;
+
+/// Per-stream receive window towards a peer that may send at a declared rate (Brutal);
+/// see [`BudTransport::cap_windows_for_declared_rates`].
+pub const DECLARED_RATE_STREAM_RECEIVE_WINDOW: u32 = 8 << 20;
+/// Connection-level receive window towards a peer that may send at a declared rate.
+pub const DECLARED_RATE_RECEIVE_WINDOW: u32 = 20 << 20;
 
 /// Initial path MTU (UDP payload size). MTU discovery raises it after the handshake.
 pub const INITIAL_MTU: u16 = 1232;
@@ -90,6 +102,31 @@ pub struct BudTransport {
     pub datagram_send_buffer_size: usize,
     /// Whether path MTU discovery runs. The initial MTU is always [`INITIAL_MTU`].
     pub mtu_discovery: bool,
+    /// Whether the receive windows are lowered to
+    /// [`DECLARED_RATE_STREAM_RECEIVE_WINDOW`] and [`DECLARED_RATE_RECEIVE_WINDOW`]
+    /// (8 and 20 MiB, those of Hysteria) where they are larger, on connections whose
+    /// peer may send at a declared rate: for a client that declares a download rate,
+    /// and for a server whose controller is Brutal. `true` by default.
+    ///
+    /// A sender that holds its rate whatever is lost fills as much of the receiver's
+    /// window as it is given with data that has holes in it. When the path carries
+    /// less than was declared, a tenth of the packets is dropped, and with 16 MiB to
+    /// fill the receiver ends up with more pieces of one stream than quinn keeps (1024):
+    /// it then closes the whole connection with "too many gaps in stream buffer". The
+    /// smaller window is used up first; the sender then waits for the receiver, which
+    /// also keeps the queue in front of the bottleneck from overflowing all the time.
+    /// The price is the rate of one stream on long paths: 8 MiB per round trip are
+    /// 335 Mbit/s at 200 ms.
+    pub cap_windows_for_declared_rates: bool,
+    /// How many packets that ask for an acknowledgement the **peer** may receive before
+    /// it has to send one; `None` leaves the peer at its default of two.
+    ///
+    /// The value an end sets governs the acknowledgements it receives: a server's
+    /// value counts for downloads, a client's for uploads. Fewer acknowledgements are
+    /// fewer packets to send, receive and decrypt on both ends. The peer still
+    /// acknowledges within its `max_ack_delay` and at once when packets arrive out of
+    /// order.
+    pub ack_eliciting_threshold: Option<u32>,
     /// Last-step hook to adjust the generated [`TransportConfig`] directly.
     ///
     /// The values above are validated against the fixed 0-RTT parameters; changes made
@@ -119,6 +156,8 @@ impl BudTransport {
             datagram_receive_buffer_size: 1_250_000,
             datagram_send_buffer_size: 1 << 20,
             mtu_discovery: true,
+            cap_windows_for_declared_rates: true,
+            ack_eliciting_threshold: None,
             tune: None,
         }
     }
@@ -133,6 +172,18 @@ impl BudTransport {
             keep_alive_interval: Some(Duration::from_secs(20)),
             ..Self::server_default()
         }
+    }
+
+    /// These settings for a connection whose peer may send at a declared rate; see
+    /// [`BudTransport::cap_windows_for_declared_rates`].
+    pub(crate) fn towards_declared_rate(mut self) -> Self {
+        if self.cap_windows_for_declared_rates {
+            self.stream_receive_window = self
+                .stream_receive_window
+                .min(DECLARED_RATE_STREAM_RECEIVE_WINDOW);
+            self.receive_window = self.receive_window.min(DECLARED_RATE_RECEIVE_WINDOW);
+        }
+        self
     }
 
     /// Checks the limits a server must offer so that 0-RTT clients stay within them.
@@ -186,6 +237,11 @@ impl BudTransport {
         if !self.mtu_discovery {
             transport.mtu_discovery_config(None);
         }
+        if let Some(threshold) = self.ack_eliciting_threshold {
+            let mut frequency = AckFrequencyConfig::default();
+            frequency.ack_eliciting_threshold(VarInt::from_u32(threshold));
+            transport.ack_frequency_config(Some(frequency));
+        }
         if let Some(factory) = &self.congestion {
             transport.congestion_controller_factory(factory.clone());
             // Brutal's pacer charges what quinn reports as sent, and with segmentation
@@ -226,6 +282,11 @@ impl fmt::Debug for BudTransport {
             )
             .field("datagram_send_buffer_size", &self.datagram_send_buffer_size)
             .field("mtu_discovery", &self.mtu_discovery)
+            .field(
+                "cap_windows_for_declared_rates",
+                &self.cap_windows_for_declared_rates,
+            )
+            .field("ack_eliciting_threshold", &self.ack_eliciting_threshold)
             .field("custom_tune", &self.tune.is_some())
             .finish()
     }
