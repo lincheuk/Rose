@@ -133,6 +133,21 @@ def proc_cpu_seconds(pid: int) -> float | None:
     return (int(rest[11]) + int(rest[12])) / CLK_TCK
 
 
+def tree_user_seconds(pid: int | None) -> float | None:
+    """User-mode CPU seconds of a process and its descendants; the rest of
+    tree_cpu_seconds is time in system calls."""
+    if pid is None:
+        return None
+    total = None
+    for p in [pid, *children_of(pid)]:
+        try:
+            data = Path(f"/proc/{p}/stat").read_text()
+        except OSError:
+            continue
+        total = (total or 0.0) + int(data[data.rindex(")") + 2 :].split()[11]) / CLK_TCK
+    return total
+
+
 def children_of(pid: int) -> list[int]:
     """All descendants of a process."""
     parents: dict[int, list[int]] = {}
@@ -725,7 +740,11 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
 
     def start(role: str, side: str) -> Proc:
         spec = expand(adapter[role], variables)
-        p = Proc(f"{name} {role}", ns_cmd(side, spec["cmd"]), workdir / f"{role}.log",
+        cmd = spec["cmd"]
+        if role == "server" and sc.get("server_cores"):
+            # taskset execs the command: the PID stays the server's.
+            cmd = ["taskset", "-c", sc["server_cores"], *cmd]
+        p = Proc(f"{name} {role}", ns_cmd(side, cmd), workdir / f"{role}.log",
                  spec.get("env"))  # fmt: skip
         procs.append(p)
         wait_ready(spec.get("ready", "sleep:0.5"), side, p, ctx)
@@ -759,6 +778,10 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
             "client": tree_cpu_seconds(client.pid if client else None),
             "linkemu": proc_cpu_seconds(link.proc.pid),
             "sink": proc_cpu_seconds(sink.pid),
+        }
+        user_before = {
+            "server": tree_user_seconds(server.pid if server else None),
+            "client": tree_user_seconds(client.pid if client else None),
         }
         tools_before = children_rusage()
         drops_before = {side: udp_socket_drops(side) for side in ("client", "server")}
@@ -834,6 +857,12 @@ def run_once(ctx: Context, name: str, test: str, sc: dict, workdir: Path) -> dic
             cpu[f"{key}_s"] = (
                 round(after - before, 3) if after is not None and before is not None else None
             )
+        for key, before in user_before.items():
+            pid = {"server": server, "client": client}[key]
+            after = tree_user_seconds(pid.pid if pid else None)
+            if after is not None and before is not None:
+                # Of `<key>_s`, the part spent outside system calls.
+                cpu[f"{key}_user_s"] = round(after - before, 3)
         cpu["tools_s"] = round(children_rusage() - tools_before, 3)
         cpu["host_busy_frac"] = round((busy1 - busy0) / max(1, total1 - total0), 3)
         cpu["host_busy_s"] = round((busy1 - busy0) / CLK_TCK, 3)
@@ -1357,6 +1386,7 @@ def build_scenarios(args: argparse.Namespace) -> list[dict]:
             "cold_bytes": args.cold_bytes,
             "overhead_mb": args.overhead_mb,
             "tcp_cc": args.tcp_cc,
+            "server_cores": args.server_cores,
             "brutal_default_mbit": args.brutal_default_mbit,
             "adapter_vars": dict(v.split("=", 1) for v in args.var),
         })  # fmt: skip
@@ -1630,6 +1660,8 @@ def scenario_label(sc: dict, test: str = "") -> tuple:
         extra.append(f"streams={sc['streams']}")
     if sc.get("tcp_cc"):
         extra.append(f"tcp_cc={sc['tcp_cc']}")
+    if sc.get("server_cores"):
+        extra.append(f"server-cores={sc['server_cores']}")
     for key, value in sorted((sc.get("adapter_vars") or {}).items()):
         extra.append(f"{key}={value}")
     queue = "none" if sc["rate_down_mbit"] == 0 else fmt_num(sc["queue_ms"])
@@ -2177,6 +2209,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--tcp-cc", default="",
                      help="override the adapter's kernel TCP congestion control (also that of "
                           "the competing flow of tcp_compete)")  # fmt: skip
+    run.add_argument("--server-cores", default="",
+                     help="CPU list the proxy server is confined to, as for taskset -c "
+                          "(for example 0); run the harness itself on the other cores "
+                          "(taskset -c 1-3 ./bench.py ...) to leave them to the server alone")
     run.add_argument("--brutal-default-mbit", type=float, default=1000.0,
                      help="bandwidth declared by Brutal adapters when the link is unlimited")  # fmt: skip
     run.add_argument("--var", action="append", default=[], metavar="NAME=VALUE",

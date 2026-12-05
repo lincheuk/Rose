@@ -345,6 +345,19 @@ CPU accounting, two figures:
   give the cost of harness and kernel alone, and the difference to them is
   what a proxy adds.
 
+Each row also has `server_user_s` and `client_user_s`: of the server's and the
+client's CPU time, the part spent outside system calls.
+
+**One core for the server.** `--server-cores 0` confines the proxy server to
+the given CPUs (`taskset -c`); run the harness itself on the others
+(`taskset -c 1-3 ./bench.py run ... --server-cores 0`) and the emulator, the
+client, the sink and the load tool leave that core to the server. The
+server's share of a core is then `cpu.server_s` over the length of the run,
+and its cost per GB says what one core carries. Packets still enter the
+server's namespace in the emulator's context, so the kernel's receive work
+for them is not on the server's core: a machine with one core in all does
+that work there too.
+
 Both depend several-fold on the rate a run reached (see Known limitations),
 so the summary prints them only for link-limited runs (`cpu_comparable`:
 steady goodput at least 90 % of the link rate and no drops at the emulator's
