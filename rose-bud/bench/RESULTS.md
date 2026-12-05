@@ -253,8 +253,10 @@ loss; 92.8, 26.2 against 92.3, 17.9 with 1 %. Datagrams beside a download at 30 
 p50 36.1 against 36.9 ms without loss, 35.8 against 36.0 ms with 1 %, the same loss.
 
 The same goodput within the run-to-run noise in all 16 pairs, 12 to 32 % less proxy
-CPU. The threshold is not the default: these are single runs at one link rate, and
-low rates, competing flows and real networks were not measured with it.
+CPU. The threshold was not the default when these rows were measured. It is now (see
+"One core"): what this section calls `bud-bbr` and `bud-brutal` are the adapters
+`bud-bbr-ack1` and `bud-brutal-ack1` of today, and the `-tuned` adapters are today's
+`bud-bbr` and `bud-brutal`.
 
 ### The passthrough lane was not built
 
@@ -274,6 +276,60 @@ No row meets the rule, and a lane for downloads alone with the uploads left on
 datagrams comes to 0.81 to 0.86 of the tuned datagram lane before its own
 bookkeeping. The acknowledgement threshold takes 13 to 20 % off the datagram lane
 here for one option.
+
+## One core (2026-12-05)
+
+The server (`rose` with a bud inbound) confined to one core with
+`bench.py --server-cores 0`, the client, the link emulator and the load tool on the
+other three. TCP through the tunnel, 30 ms round trip, no loss, single runs of 16 s.
+"Core" is the server's CPU time, kernel work included, as a share of the one core;
+s/GB is the same time per GB of payload.
+
+"Before" is commit `87ae123`. "After" has an acknowledgement per eleven packets
+instead of every second one by default, the cipher crates of the next generation
+(GHASH over several blocks at once) and no empty read after a short batch. "After,
+threshold 1" is the same build with the old acknowledgement default
+(`bud-bbr-ack1`), which separates the two effects.
+
+| Link, direction | Before: Mbit/s, core, s/GB | After, threshold 1 | After |
+|---|---|---|---|
+| 100 Mbit/s, download | 93.5, 15.6 %, 13.4 | 94.0, 12.9 %, 11.0 | 93.7, 6.9 %, 5.9 |
+| 100 Mbit/s, upload | 93.4, 25.9 %, 22.8 | 93.4, 22.4 %, 19.8 | 93.1, 18.1 %, 16.1 |
+| 300 Mbit/s, download | 244.7, 21.6 %, 6.9 | | 262.7, 12.9 %, 3.9 |
+| 300 Mbit/s, upload | 255.9, 51.1 %, 16.5 | | 270.9, 48.8 %, 14.7 |
+| 1 Gbit/s, download | | | 931.1, 28.6 %, 2.5 |
+| 1 Gbit/s, upload | | | 897.9, 83.3 %, 7.5 |
+| unlimited, download | 2695, 75.8 %, 2.30 | 3074, 68.2 %, 1.79 | 3071, 67.7 %, 1.80 |
+| unlimited, upload | 2262, 77.0 %, 2.63 | 3304, 83.3 %, 2.03 | 3309, 83.5 %, 2.07 |
+
+On the unlimited link the client side is the limit, not the server's core. With the
+threshold alone on the old build (`ack_threshold: 10` on both ends at `87ae123`) the
+100 Mbit/s rows were 7.2 % and 19.5 %: 54 % and 25 % less than the 15.6 % and 25.9 %
+of that build's default.
+
+Uploads cost the server more than downloads at the same rate because every packet
+arrives on its own: one wake-up, one `recvmmsg` and one write to the TCP socket per
+packet, most of it kernel time (6.5 of 9.1 CPU seconds in the 300 Mbit/s row), where a
+download reads the TCP socket in large pieces and sends with segmentation offload.
+At 1 Gbit/s an upload takes most of the core.
+
+Brutal, told the link's rate, same build ("After"):
+
+| Link, direction | bud-bbr | bud-brutal |
+|---|---|---|
+| 100 Mbit/s, download | 93.7, 6.9 %, 5.9 | 94.8, 9.5 %, 8.0 |
+| 100 Mbit/s, upload | 93.1, 18.1 %, 16.1 | 93.7, 14.0 %, 12.2 |
+| 300 Mbit/s, download | 262.7, 12.9 %, 3.9 | 288.3, 15.9 %, 4.4 |
+| 300 Mbit/s, upload | 270.9, 48.8 %, 14.7 | 282.5, 48.2 %, 13.7 |
+| 1 Gbit/s, download | 931.1, 28.6 %, 2.5 | 948.1, 39.7 %, 3.4 |
+| 1 Gbit/s, upload | 897.9, 83.3 %, 7.5 | 941.1, 84.6 %, 7.3 |
+
+A Brutal download costs the server 13 to 39 % more than a BBR one: Brutal sends
+without segmentation offload, one system call per packet.
+
+For reference at `87ae123`, same conditions: hy2-official-bbr 28.7 % (download) and
+44.7 % (upload) at 100 Mbit/s, 879 and 669 Mbit/s on the unlimited link;
+rose-snell-bbr 2.1 % and 11.0 %, 2648 and 2117 Mbit/s.
 
 ## Limits
 
