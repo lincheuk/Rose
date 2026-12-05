@@ -75,14 +75,15 @@
 //! is sampled while the gate is closed and says nothing about the sending rate; use
 //! [`Brutal::pacing_rate`].
 
+use crate::hop::HopShared;
 use quinn::congestion::{Controller, ControllerFactory, CubicConfig};
 use quinn_proto::RttEstimator;
 use std::any::Any;
 use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Seconds of acknowledgement history behind the ack rate.
@@ -625,6 +626,213 @@ pub fn controller_kind(connection: &quinn::Connection) -> Option<CongestionContr
         Some(CongestionControl::Cubic)
     } else {
         None
+    }
+}
+
+/// Lets a connection send right after its path changed.
+///
+/// A port that was blocked leaves a sender with a full congestion window: what it had
+/// in flight is neither acknowledged nor declared lost yet. quinn then builds nothing
+/// that asks for an acknowledgement, and no acknowledgement either while data waits
+/// (`Connection::poll_transmit` skips the packet space), until its probe timer fires;
+/// after seconds of silence that timer has backed off to seconds. So the first
+/// datagram over the new port, the one that tells the peer where the client is now
+/// and the one whose acknowledgement tells the sender what was lost, would wait for
+/// the timer.
+///
+/// A kick opens the window for [`KICK_PACKETS`] packets. On a client it is given when
+/// the acknowledgement rule asks for another port, on a server when a client is heard
+/// on another port than before.
+#[derive(Default)]
+pub(crate) struct PathKick {
+    /// Packets that may still leave past the window.
+    packets: AtomicU32,
+    /// Milliseconds since `started` of the last kick, plus one; 0: none yet.
+    last: AtomicU64,
+    /// Wakes whoever sends the probe that follows a kick (the proxy layer).
+    moved: tokio::sync::Notify,
+    started: OnceLock<Instant>,
+}
+
+/// Packets a kick lets out. With segmentation offload quinn looks at the window for
+/// the next datagram before it reports the previous one as sent, so one more may go.
+pub(crate) const KICK_PACKETS: u32 = 2;
+
+/// A connection is kicked at most this often: whoever can move a client's reply port
+/// (section 10 of `PROTOCOL.md`) must not get a stream of packets out of it.
+const KICK_INTERVAL: Duration = Duration::from_millis(250);
+
+impl PathKick {
+    /// Opens the window for a few packets, unless that happened a moment ago. Returns
+    /// whether it did.
+    pub(crate) fn kick(&self) -> bool {
+        let started = *self.started.get_or_init(Instant::now);
+        let now = started.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64 + 1;
+        let last = self.last.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < KICK_INTERVAL.as_millis() as u64 {
+            return false;
+        }
+        self.last.store(now, Ordering::Relaxed);
+        self.packets.store(KICK_PACKETS, Ordering::Relaxed);
+        self.moved.notify_one();
+        true
+    }
+
+    /// Resolves after the next kick (or at once, if one happened since the last call).
+    pub(crate) async fn kicked(&self) {
+        self.moved.notified().await;
+    }
+
+    /// Whether packets may leave past the window right now.
+    pub(crate) fn open(&self) -> bool {
+        self.packets.load(Ordering::Relaxed) > 0
+    }
+
+    fn sent(&self) {
+        if self.open() {
+            let _ = self
+                .packets
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |packets| {
+                    packets.checked_sub(1)
+                });
+        }
+    }
+}
+
+/// Wraps a controller factory for a connection whose path can change under it: a
+/// client with a port set, or a connection of a server that listens on several ports.
+/// The controllers it builds let a [`PathKick`] through and, for a client, tell the
+/// hopping state of every packet the peer newly acknowledged; they are the wrapped
+/// ones in everything else.
+///
+/// An acknowledgement of something new needs both directions of the port in use, and
+/// it is authenticated; that a datagram arrived says neither (a server whose own data
+/// stays unacknowledged keeps sending, from the port the client can no longer reach
+/// it on).
+pub(crate) struct AckWitness {
+    inner: SharedControllerFactory,
+    hop: Option<Arc<HopShared>>,
+    kick: Arc<PathKick>,
+}
+
+impl AckWitness {
+    /// For a client with a port set. Wraps `inner`, or quinn's default controller when
+    /// there is none.
+    pub(crate) fn wrap(
+        inner: Option<SharedControllerFactory>,
+        hop: Arc<HopShared>,
+    ) -> SharedControllerFactory {
+        Arc::new(Self {
+            inner: inner.unwrap_or_else(cubic_factory),
+            kick: hop.kick().clone(),
+            hop: Some(hop),
+        })
+    }
+
+    /// For a connection of a server on several ports.
+    pub(crate) fn kicked(
+        inner: Option<SharedControllerFactory>,
+        kick: Arc<PathKick>,
+    ) -> SharedControllerFactory {
+        Arc::new(Self {
+            inner: inner.unwrap_or_else(cubic_factory),
+            hop: None,
+            kick,
+        })
+    }
+}
+
+impl ControllerFactory for AckWitness {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Witnessed {
+            inner: self.inner.clone().build(now, current_mtu),
+            hop: self.hop.clone(),
+            kick: self.kick.clone(),
+        })
+    }
+}
+
+struct Witnessed {
+    inner: Box<dyn Controller>,
+    hop: Option<Arc<HopShared>>,
+    kick: Arc<PathKick>,
+}
+
+impl Controller for Witnessed {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.kick.sent();
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        if let Some(hop) = &self.hop {
+            hop.note_ack();
+        }
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    /// Without bound while a kick lasts: quinn compares the bytes in flight with this,
+    /// and switches its own pacer off for a window this large.
+    fn window(&self) -> u64 {
+        if self.kick.open() {
+            return u64::MAX;
+        }
+        self.inner.window()
+    }
+
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        self.inner.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            hop: self.hop.clone(),
+            kick: self.kick.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    /// The wrapped controller, so that code that asks what a connection runs
+    /// ([`controller_kind`], the datagram budget) finds it.
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self.inner.into_any()
     }
 }
 

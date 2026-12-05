@@ -101,11 +101,13 @@ mod connector;
 mod crypto;
 mod error;
 mod flight;
+mod hop;
 mod keys;
 mod listener;
 mod mask;
 mod noise;
 mod packet;
+mod ports;
 pub mod protocol;
 pub mod quic;
 mod server;
@@ -127,14 +129,16 @@ pub use config::{
 pub use congestion::{Brutal, BrutalFactory, BrutalHandle, CongestionControl, MIN_BRUTAL_RATE};
 pub use connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
 pub use error::{Error, Result};
+pub use hop::{HopConfig, HopStats};
 pub use keys::{ServerKeys, ServerPublicKey, UID_LEN, UserKey};
 pub use listener::{
     BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
-    ServerSettings, SettingsProvider,
+    MAX_LISTEN_PORTS, ServerSettings, SettingsProvider,
 };
 pub use mask::{MIN_LONG_DATAGRAM, MIN_SHORT_DATAGRAM};
 pub use noise::TIMESTAMP_WINDOW_SECS;
 pub use packet::BudCipher;
+pub use ports::PortSet;
 pub use protocol::{Hello, Settings, Status};
 pub use quic::QuicPolicy;
 pub use server::{BudServer, BudServerConfig};

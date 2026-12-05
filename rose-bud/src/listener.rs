@@ -2,14 +2,16 @@
 
 use crate::cid::{BudCidGenerator, CidAuthenticator, SERVER_CID_LEN};
 use crate::config::{BUD_VERSION, BudTransport, MAX_SERVER_SETTINGS, has_empty_initial_source_cid};
+use crate::congestion::{AckWitness, PathKick};
 use crate::crypto;
 use crate::flight::{Flight, INITIAL_DCID_LEN, ReplayCache, Seen, Verified};
 use crate::keys::{Deployment, ServerKeys, UID_LEN, UserKey};
 use crate::mask::{Mask, Shape};
 use crate::noise::{self, Message1, ServerHandshake};
 use crate::packet::{self, BudCipher};
+use crate::ports::PortSet;
 use crate::session::{ResetKey, ServerCrypto, TokenKey, decode_payload, unix_now};
-use crate::socket::{Admission, BudSocket, SocketCounters};
+use crate::socket::{Admission, BudSocket, REPLY_PORTS_CAPACITY, ReplyPorts, SocketCounters};
 use crate::wire::{LongHeader, LongType, first_flight_crypto};
 use crate::{Error, Result};
 use quinn::congestion::ControllerFactory;
@@ -18,10 +20,11 @@ use quinn_proto::Side;
 use quinn_proto::transport_parameters::TransportParameters;
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -115,6 +118,11 @@ pub struct BudListenerConfig {
     pub accept_backlog: usize,
     /// Per-connection choice of the congestion controller; see [`CongestionSelector`].
     pub congestion_selector: Option<CongestionSelector>,
+    /// A listener on several ports remembers for this many client addresses which port
+    /// they were last heard on (only for clients that are not on the first port). When
+    /// the table is full an entry is evicted; its client is answered from the first
+    /// port until its next datagram arrives.
+    pub reply_ports_capacity: usize,
 }
 
 impl fmt::Debug for BudListenerConfig {
@@ -128,6 +136,7 @@ impl fmt::Debug for BudListenerConfig {
             .field("replay_cache_capacity", &self.replay_cache_capacity)
             .field("accept_backlog", &self.accept_backlog)
             .field("congestion_selector", &self.congestion_selector.is_some())
+            .field("reply_ports_capacity", &self.reply_ports_capacity)
             .finish()
     }
 }
@@ -143,9 +152,14 @@ impl BudListenerConfig {
             replay_cache_capacity: 1 << 18,
             accept_backlog: 1024,
             congestion_selector: None,
+            reply_ports_capacity: REPLY_PORTS_CAPACITY,
         }
     }
 }
+
+/// The most UDP ports one listener binds. A larger set is served by one port and a
+/// redirect rule of the firewall.
+pub const MAX_LISTEN_PORTS: u32 = 1024;
 
 /// Counters of a listener, for metrics and for verifying that the server stays silent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -178,6 +192,12 @@ pub struct BudStats {
     pub incoming_ignored: u64,
     /// Entries currently held by the replay cache.
     pub replay_cache_entries: u64,
+    /// UDP ports the listener serves.
+    pub ports: u64,
+    /// Client addresses currently answered from a port other than the first.
+    pub reply_ports: u64,
+    /// Entries of that table evicted because it was full.
+    pub reply_ports_evicted: u64,
 }
 
 #[derive(Default)]
@@ -406,6 +426,9 @@ pub struct BudIncoming {
     pub cipher: BudCipher,
     /// The client's address when the first flight arrived.
     pub remote_address: SocketAddr,
+    /// On a listener with several ports: given when the client is heard on another
+    /// port than before.
+    pub(crate) path_kick: Option<Arc<PathKick>>,
     state: watch::Receiver<HandshakeState>,
 }
 
@@ -434,6 +457,7 @@ impl fmt::Debug for BudIncoming {
 
 /// A listening Bud server endpoint.
 pub struct BudListener {
+    socket: Arc<BudSocket>,
     endpoint: Endpoint,
     shared: Arc<ServerShared>,
     socket_counters: Arc<SocketCounters>,
@@ -452,6 +476,49 @@ impl BudListener {
     /// Starts serving on an already bound UDP socket. Must be called inside a Tokio
     /// runtime.
     pub fn from_socket(socket: std::net::UdpSocket, config: BudListenerConfig) -> Result<Self> {
+        Self::from_sockets(vec![socket], config)
+    }
+
+    /// Binds every port of `ports` on `ip` and starts serving on all of them as one
+    /// listener: a connection is not bound to a port, and each client is answered from
+    /// the port it was last heard on. At most [`MAX_LISTEN_PORTS`] ports; if one cannot
+    /// be bound, none is served. Must be called inside a Tokio runtime.
+    pub fn bind_ports(ip: IpAddr, ports: &PortSet, config: BudListenerConfig) -> Result<Self> {
+        if ports.len() > MAX_LISTEN_PORTS {
+            return Err(Error::Config(
+                "more than 1024 listening ports; for a larger set listen on one port and \
+                 redirect the others to it with a firewall rule",
+            ));
+        }
+        // The first port listed first: it is the one the listener is named by.
+        let first = ports.first();
+        let mut sockets = Vec::with_capacity(ports.len() as usize);
+        for port in std::iter::once(first).chain(ports.iter().filter(|port| *port != first)) {
+            let socket = std::net::UdpSocket::bind(SocketAddr::new(ip, port)).map_err(|error| {
+                io::Error::new(error.kind(), format!("UDP port {port}: {error}"))
+            })?;
+            sockets.push(socket);
+        }
+        Self::from_sockets(sockets, config)
+    }
+
+    /// Starts serving on already bound UDP sockets as one listener; see
+    /// [`BudListener::bind_ports`]. The sockets should differ in their port only. The
+    /// first one names the listener ([`BudListener::local_addr`]). Must be called inside
+    /// a Tokio runtime.
+    pub fn from_sockets(
+        sockets: Vec<std::net::UdpSocket>,
+        config: BudListenerConfig,
+    ) -> Result<Self> {
+        if sockets.is_empty() {
+            return Err(Error::Config("a listener needs a socket"));
+        }
+        if sockets.len() > MAX_LISTEN_PORTS as usize {
+            return Err(Error::Config("more than 1024 listening sockets"));
+        }
+        if config.reply_ports_capacity == 0 {
+            return Err(Error::Config("reply_ports_capacity must be non-zero"));
+        }
         config.transport.validate_server()?;
         if matches!(&config.settings, ServerSettings::Static(bytes) if bytes.len() > MAX_SERVER_SETTINGS)
         {
@@ -483,8 +550,15 @@ impl BudListener {
         });
 
         let socket_counters = Arc::new(SocketCounters::default());
-        let socket = Arc::new(BudSocket::new(
-            socket,
+        // An entry outlives the connection it served by a little, so that the datagrams
+        // that close the connection still leave from the right port.
+        let replies = ReplyPorts::new(
+            config.transport.max_idle_timeout + Duration::from_secs(30),
+            config.reply_ports_capacity,
+        );
+        let socket = Arc::new(BudSocket::listening(
+            sockets,
+            replies,
             mask,
             shared.clone(),
             socket_counters.clone(),
@@ -510,16 +584,22 @@ impl BudListener {
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config,
             Some(server_config.clone()),
-            socket,
+            socket.clone(),
             Arc::new(quinn::TokioRuntime),
         )?;
 
         let (sender, receiver) = mpsc::channel(config.accept_backlog);
-        let per_connection = config.congestion_selector.map(|selector| PerConnection {
-            selector,
-            transport: config.transport.clone(),
-            base: server_config,
-        });
+        // Connections get a transport configuration of their own when their controller
+        // is chosen per connection, and on several ports, where each one's controller
+        // is told when its client moves to another port.
+        let several_ports = socket.replies().is_some();
+        let per_connection =
+            (config.congestion_selector.is_some() || several_ports).then(|| PerConnection {
+                selector: config.congestion_selector,
+                transport: config.transport.clone(),
+                base: server_config,
+                socket: several_ports.then(|| socket.clone()),
+            });
         let accept_task = tokio::spawn(accept_loop(
             endpoint.clone(),
             shared.clone(),
@@ -528,6 +608,7 @@ impl BudListener {
         ));
 
         Ok(Self {
+            socket,
             endpoint,
             shared,
             socket_counters,
@@ -542,7 +623,7 @@ impl BudListener {
         self.incoming.lock().await.recv().await
     }
 
-    /// The local address of the UDP socket.
+    /// The local address of the UDP socket, of the first one if there are several.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -571,6 +652,12 @@ impl BudListener {
             flights_overflow: filter.overflow.load(Ordering::Relaxed),
             incoming_ignored: filter.ignored.load(Ordering::Relaxed),
             replay_cache_entries: self.shared.cache.len() as u64,
+            ports: self.socket.port_count() as u64,
+            reply_ports: self
+                .socket
+                .replies()
+                .map_or(0, |replies| replies.len() as u64),
+            reply_ports_evicted: self.socket.replies().map_or(0, ReplyPorts::evicted),
         }
     }
 
@@ -608,27 +695,46 @@ impl fmt::Debug for BudListener {
 
 /// What the accept loop needs to give one connection its own congestion controller.
 struct PerConnection {
-    selector: CongestionSelector,
+    selector: Option<CongestionSelector>,
     transport: BudTransport,
     base: quinn::ServerConfig,
+    /// The sockets of a listener on several ports.
+    socket: Option<Arc<BudSocket>>,
 }
 
 impl PerConnection {
-    /// A server configuration for one connection, or `None` to use the listener's.
+    /// A server configuration for one connection of the client at `remote`, or `None`
+    /// to use the listener's. On several ports it comes with the handle through which
+    /// the connection learns that its client moved to another port.
     fn server_config(
         &self,
         user: &BudUser,
         client_hello: &[u8],
-    ) -> Option<Arc<quinn::ServerConfig>> {
-        let factory = (self.selector)(user, client_hello)?;
+        remote: SocketAddr,
+    ) -> Option<(Arc<quinn::ServerConfig>, Option<Arc<PathKick>>)> {
+        let chosen = self
+            .selector
+            .as_ref()
+            .and_then(|selector| selector(user, client_hello));
+        let replies = self.socket.as_ref().and_then(|socket| socket.replies());
+        if chosen.is_none() && replies.is_none() {
+            return None;
+        }
         let mut transport = self.transport.clone();
-        transport.congestion = Some(factory);
+        let mut factory = chosen.or_else(|| transport.congestion.clone());
+        let kick = replies.map(|replies| {
+            let kick = Arc::new(PathKick::default());
+            factory = Some(AckWitness::kicked(factory.take(), kick.clone()));
+            replies.watch(remote, &kick);
+            kick
+        });
+        transport.congestion = factory;
         // The listener's transport was validated when it was bound; only the controller
         // differs here, so building cannot fail in practice.
         let transport = transport.build().ok()?;
         let mut config = self.base.clone();
         config.transport_config(Arc::new(transport));
-        Some(Arc::new(config))
+        Some((Arc::new(config), kick))
     }
 }
 
@@ -652,10 +758,10 @@ async fn accept_loop(
         };
         let custom = per_connection
             .as_ref()
-            .and_then(|per| per.server_config(&flight.user, &flight.client_hello));
-        let accepted = match custom {
-            Some(config) => incoming.accept_with(config),
-            None => incoming.accept(),
+            .and_then(|per| per.server_config(&flight.user, &flight.client_hello, flight.remote));
+        let (accepted, path_kick) = match custom {
+            Some((config, kick)) => (incoming.accept_with(config), kick),
+            None => (incoming.accept(), None),
         };
         let connecting = match accepted {
             Ok(connecting) => connecting,
@@ -695,6 +801,7 @@ async fn accept_loop(
             zero_rtt: shared.accept_zero_rtt,
             cipher: flight.cipher,
             remote_address: flight.remote,
+            path_kick,
             state,
         };
         match sender.try_send(incoming) {

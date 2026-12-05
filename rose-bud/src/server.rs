@@ -7,8 +7,9 @@ use crate::congestion::{
 };
 use crate::listener::{
     BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
-    ServerSettings,
+    MAX_LISTEN_PORTS, ServerSettings,
 };
+use crate::ports::PortSet;
 use crate::protocol::{
     DEFAULT_FLOW_TABLE_SIZE, FEATURE_UDP, Hello, MAX_FLOW_TABLE_SIZE, MAX_PADDING, Settings,
     Status, encode_tcp_response, random_padding, read_tcp_request,
@@ -49,6 +50,12 @@ const REAP_INTERVAL: Duration = Duration::from_secs(10);
 pub struct BudServerConfig {
     /// The UDP address to listen on.
     pub listen: Endpoint,
+    /// More UDP ports of the same address to listen on, for clients that change port
+    /// (port hopping). A connection is not bound to a port: each client is answered
+    /// from the port it was last heard on. Together with the port of
+    /// [`BudServerConfig::listen`] at most
+    /// [`MAX_LISTEN_PORTS`](crate::MAX_LISTEN_PORTS).
+    pub hop_ports: Option<PortSet>,
     /// The server's static key pair.
     pub keys: ServerKeys,
     /// The users allowed to connect. [`BudUser::send_rate_limit`] caps the Brutal rate of
@@ -102,9 +109,25 @@ pub struct BudServerConfig {
 }
 
 impl BudServerConfig {
+    /// Every port the server listens on, the port of [`BudServerConfig::listen`] first.
+    pub fn listen_ports(&self) -> PortSet {
+        let first = PortSet::single(self.listen.port);
+        match &self.hop_ports {
+            Some(ports) => first.union(ports),
+            None => first,
+        }
+    }
+
+    /// Sets the additional ports to listen on; see [`BudServerConfig::hop_ports`].
+    pub fn with_hop_ports(mut self, ports: Option<PortSet>) -> Self {
+        self.hop_ports = ports;
+        self
+    }
+
     pub fn new(listen: Endpoint, keys: ServerKeys, users: Vec<BudUser>) -> Self {
         Self {
             listen,
+            hop_ports: None,
             keys,
             users,
             transport: BudTransport::server_default(),
@@ -253,6 +276,12 @@ impl<D: Dialer + 'static> BudServer<D> {
                 "recv_rate: the lowest rate is 0.525 Mbit/s (65536 bytes per second)",
             ));
         }
+        if config.listen_ports().len() > MAX_LISTEN_PORTS {
+            return Err(Error::Config(
+                "more than 1024 listening ports; for a larger set listen on one port and \
+                 redirect the others to it with a firewall rule",
+            ));
+        }
         let users = config.users.clone();
         Ok(Self {
             inner: Arc::new(Inner {
@@ -328,27 +357,39 @@ impl<D: Dialer + 'static> BudServer<D> {
         listener
     }
 
-    /// Binds the UDP socket on [`BudServerConfig::listen`].
+    /// Binds the UDP socket on [`BudServerConfig::listen`], and one for every port of
+    /// [`BudServerConfig::hop_ports`].
     pub async fn bind(&self) -> Result<Arc<BudListener>> {
-        let address = self
-            .inner
-            .config
-            .listen
-            .resolve()
-            .await
-            .map_err(Error::Core)?;
-        self.bind_socket(std::net::UdpSocket::bind(address)?)
+        let config = &self.inner.config;
+        let address = config.listen.resolve().await.map_err(Error::Core)?;
+        if config.hop_ports.is_none() {
+            return self.bind_socket(std::net::UdpSocket::bind(address)?);
+        }
+        let ports = PortSet::single(address.port()).union(&config.listen_ports());
+        let listener = BudListener::bind_ports(address.ip(), &ports, self.listener_config())?;
+        Ok(self.register(Arc::new(listener)))
     }
 
     /// Starts listening on an already bound UDP socket.
     pub fn bind_socket(&self, socket: std::net::UdpSocket) -> Result<Arc<BudListener>> {
         let listener = Arc::new(BudListener::from_socket(socket, self.listener_config())?);
+        Ok(self.register(listener))
+    }
+
+    /// Starts listening on already bound UDP sockets as one listener; see
+    /// [`BudListener::from_sockets`].
+    pub fn bind_sockets(&self, sockets: Vec<std::net::UdpSocket>) -> Result<Arc<BudListener>> {
+        let listener = Arc::new(BudListener::from_sockets(sockets, self.listener_config())?);
+        Ok(self.register(listener))
+    }
+
+    fn register(&self, listener: Arc<BudListener>) -> Arc<BudListener> {
         self.inner
             .listeners
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::downgrade(&listener));
-        Ok(listener)
+        listener
     }
 
     /// Binds and serves until the listener is closed.
@@ -401,6 +442,7 @@ impl<D: Dialer + 'static> BudServer<D> {
     pub async fn serve_connection(&self, mut incoming: BudIncoming) -> Result<()> {
         let config = &self.inner.config;
         let connection = incoming.connection.clone();
+        let path_kick = incoming.path_kick.take();
         let hello = Hello::decode(&incoming.client_hello).unwrap_or_default();
         let context = SessionContext {
             peer: Some(incoming.remote_address),
@@ -441,13 +483,39 @@ impl<D: Dialer + 'static> BudServer<D> {
             relays.push(Arc::downgrade(&relay));
             relay
         });
-        let datagrams = udp.clone().map(|relay| {
-            let mut confirmed = confirmed.clone();
+        let datagrams = match udp.clone() {
+            Some(relay) => {
+                let mut confirmed = confirmed.clone();
+                tokio::spawn(async move {
+                    if !wait_confirmed(&mut confirmed).await {
+                        return;
+                    }
+                    relay.run().await;
+                })
+            }
+            // Without a relay nobody reads datagrams, and a client with a port set
+            // sends its probes whether or not UDP is relayed: read and discard.
+            None => {
+                let connection = connection.clone();
+                tokio::spawn(async move { while connection.read_datagram().await.is_ok() {} })
+            }
+        };
+
+        // A client that is heard on another port than before left a port that stopped
+        // carrying one direction. A probe goes after the packets the kick let out: its
+        // acknowledgement tells this side what of its own was lost on the old port,
+        // also when it has nothing more to send (section 15.2 of `PROTOCOL.md`).
+        let moved = path_kick.map(|kick| {
+            let connection = connection.clone();
             tokio::spawn(async move {
-                if !wait_confirmed(&mut confirmed).await {
-                    return;
+                loop {
+                    kick.kicked().await;
+                    if connection.send_datagram(crate::udp::probe()).is_err()
+                        && connection.close_reason().is_some()
+                    {
+                        return;
+                    }
                 }
-                relay.run().await;
             })
         });
 
@@ -465,8 +533,9 @@ impl<D: Dialer + 'static> BudServer<D> {
         if let Some(relay) = udp {
             relay.shutdown();
         }
-        if let Some(task) = datagrams {
-            task.abort();
+        datagrams.abort();
+        if let Some(moved) = moved {
+            moved.abort();
         }
         Ok(())
     }
@@ -548,6 +617,9 @@ impl<D: Dialer + 'static> BudServer<D> {
             total.flights_overflow += stats.flights_overflow;
             total.incoming_ignored += stats.incoming_ignored;
             total.replay_cache_entries += stats.replay_cache_entries;
+            total.ports += stats.ports;
+            total.reply_ports += stats.reply_ports;
+            total.reply_ports_evicted += stats.reply_ports_evicted;
         }
         total
     }

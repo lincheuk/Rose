@@ -34,6 +34,14 @@ pub const FORM_CONTROL: u64 = 3;
 pub const OP_FLOW_ACK: u8 = 1;
 /// Control operation: the flow identifier is unknown; the sender must rebind it.
 pub const OP_FLOW_RESET: u8 = 2;
+/// Control operation: nothing, for flow identifier 0. A client with a port set sends
+/// it to have something acknowledged (section 15.2 of `PROTOCOL.md`).
+pub const OP_PROBE: u8 = 3;
+
+/// The probe datagram.
+pub(crate) fn probe() -> Bytes {
+    Bytes::from_static(&[FORM_CONTROL as u8, OP_PROBE])
+}
 
 /// Largest UDP payload that is relayed.
 pub const MAX_UDP_PAYLOAD: usize = 65_535;
@@ -859,6 +867,8 @@ impl Mux {
                             flow.acked = false;
                         }
                     }
+                    // A probe asks for nothing but the acknowledgement QUIC gave it.
+                    OP_PROBE => {}
                     // Unknown operations are ignored.
                     _ => {}
                 }

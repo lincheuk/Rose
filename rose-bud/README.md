@@ -15,6 +15,7 @@ Transport:
 - **Datagram mask**: every UDP datagram is indistinguishable from random bytes without the server's public key, at zero bytes of overhead and one AES block per data packet; segmentation offload (GSO/GRO) and path MTU discovery stay enabled
 - **Silent server**: unknown users, replays, garbage, other QUIC versions and forged packets get no reply at all (no Version Negotiation, Retry, stateless reset or CONNECTION_CLOSE)
 - In-memory replay cache for first flights, coarse timestamp check, hot-reloadable users
+- **Port hopping**: a server listens on a set of UDP ports, a client changes between them at random every half minute and leaves a port that stopped answering after about two seconds, without the QUIC connection noticing
 
 Proxy layer:
 
@@ -61,6 +62,8 @@ The windows decide two things. A stream moves at most one stream window per roun
 
 `max_send_rate` and `BudUser::send_rate_limit` cap the rate a client declares; they apply to Brutal only, and a client that declares no rate is not limited by them (its connection runs BBR). Without them a declared rate still counts for at most 10 Gbit/s. Brutal paces its rate with a timer and holds it at any round-trip time, also on a LAN. The lowest rate is 65 536 bytes per second (0.525 Mbit/s): `BudClient::new` and `BudServer::new` refuse a configuration with a lower `up_rate`, `down_rate`, `max_send_rate` or `recv_rate` (0, where it means "none", stays allowed), and a lower rate that arrives from the peer or from a user's limit is paced at 65 536. Brutal connections send one datagram per system call, without segmentation offload.
 
+**Port sets.** `BudServerConfig::with_hop_ports(Some(PortSet::parse("20000-20063")?))` makes the server listen on those ports besides the one of its endpoint, at most 1024 (`MAX_LISTEN_PORTS`) in all, with one socket per port; `BudServer::stats` then reports `ports`, `reply_ports` (client addresses whose reply port is remembered) and `reply_ports_evicted`. Every port takes connections, also from clients that know only one of them, and a connection is not bound to the port it began on: the server answers each client from the port it last heard that client on. Each socket asks for buffers of its own: 8 MiB up to 64 ports, less beyond that (512 MiB divided by the number of ports, 1 MiB at least), and gets what `net.core.rmem_max` and `net.core.wmem_max` allow, as below. A set too large to listen on can be led to one port by a firewall rule on the server's host (`iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 443`); the server then sees another client address for every port, every change of port is a QUIC migration with its path validation, and a client whose first port is dead cannot move during the handshake. Listening is the better choice wherever the set fits.
+
 A busy server needs socket buffers to match: the crate asks the system for 8 MiB send and receive buffers on its UDP socket and gets what `net.core.rmem_max` and `net.core.wmem_max` allow (about 200 kB by default on Linux), so raise those two (`sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608`) on a server that carries more than a few tens of Mbit/s. The same goes for a client on a fast line.
 
 ## Client
@@ -105,6 +108,7 @@ What the client does about a server that does not behave:
 - `server` may be a name with several addresses, and `server_addresses` may list more: an attempt that got no answer is followed by one to the next address, and an address that answered is kept. Every address that does not answer costs the requests that wait one handshake timeout (10 s), so a name should only carry addresses the server listens on.
 - A Bud server answers nothing it cannot verify, so a wrong key and a wrong clock look exactly like a server that is down. `BudClient::failures` reports every attempt that failed, with the address and whether it timed out; `bud-client` prints it with a hint.
 - When a server refuses the data of a first flight (`accept_zero_rtt` off), the requests that were sent in it are sent again after the handshake without the application noticing.
+- With a port set (`BudClientConfig::hop`, a `HopConfig` over a `PortSet` that the server listens on), the client sends to one port at a time, drawn at random, and changes it every 24 to 36 s (`HopConfig::interval`; `None` for never). It leaves a port earlier when three datagrams to it went unanswered for 2 s, or when nothing it sent was acknowledged for 2 s (`HopConfig::silence`; it should stay above the path's round-trip time, and `None` turns both rules off), and passes over such a port for ten minutes. A transfer in progress survives the block of its port: with the defaults an upload stood still for 2.1 to 2.4 s in the tests and a download for 3.2 to 3.7 s (a client that only receives first has to send something that goes unanswered: a two-byte probe, about once per second while data arrives). Both sides send at once after such a change instead of waiting for QUIC's retransmission timer, which by then has backed off to seconds. The connection and its streams are the same before and after. `BudClient::hop_stats` counts the changes by cause. A server that is down is still given up after `dead_peer_timeout`, having been tried on several ports, and the next attempt goes to the next address. Behind a symmetric NAT every change is a QUIC migration, which works but costs a path validation each time; there `interval: None` is the better setting.
 - A UDP payload is dropped, like on a full socket buffer, when more waits for the tunnel than it sends in about 75 ms (`UdpStats::dropped_congested`); a flow that offers more than the line carries does not delay the others by more than that.
 
 ## Binaries
@@ -130,7 +134,9 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 | Option | Meaning |
 |---|---|
 | `--listen ADDR:PORT` | local SOCKS5 address (default `127.0.0.1:1080`; port 0 picks one, printed on standard error) |
-| `--server HOST:PORT` | the Bud server (UDP); a name with several addresses is tried address by address |
+| `--server HOST:PORTS` | the Bud server (UDP); a name with several addresses is tried address by address. `PORTS` is one port, or a list of ports and ranges (`443,20000-20063`) that the server listens on: the client then changes between them |
+| `--hop-interval TIME` | with several ports: seconds on one port. `30` (the default) means 24 to 36 s, drawn for every change; `20-60` gives the range; `off` changes port only when the one in use stops answering. At least 5 |
+| `--hop-silence SECONDS` | with several ports: leave a port that did not answer for this long (default 2, at least 1; keep it above the round-trip time of the path) |
 | `--server-key KEY` | the server's public key |
 | `--user-key KEY` / `--user-secret TEXT` | the user's key, or a high-entropy secret to derive it from |
 | `--congestion bbr\|cubic\|brutal` | congestion control of the upload direction (default `bbr`) |
@@ -142,7 +148,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 
 Names of controllers and policies are accepted in any case. `bud-client` keeps running when the server cannot be reached and says so on standard error, at most once every 10 s: with the address it tried and, when the server did not answer, what to check (the two keys, the clocks, UDP reachability). A `CONNECT` that gets no word from the server about its destination within 20 s is answered with a SOCKS5 failure, and an application that does not finish the SOCKS5 negotiation within 10 s is dropped.
 
-`bud-server` takes `--listen`, `--key`, `--user NAME:KEY` / `--user-secret NAME:TEXT` (repeatable), `--congestion` (default `bbr`), `--max-send-mbps` (a cap for `brutal`; 0 for none), `--recv-mbps` (both at least 0.525), `--quic-advice`, `--no-udp` and `--no-zero-rtt`. On SIGINT and SIGTERM it closes its connections before it ends, so that clients go to its successor with their next request instead of waiting for a server that is gone.
+`bud-server` takes `--listen ADDR:PORTS` (one port, or a list of ports and ranges, at most 1024 ports), `--key`, `--user NAME:KEY` / `--user-secret NAME:TEXT` (repeatable), `--congestion` (default `bbr`), `--max-send-mbps` (a cap for `brutal`; 0 for none), `--recv-mbps` (both at least 0.525), `--quic-advice`, `--no-udp` and `--no-zero-rtt`. On SIGINT and SIGTERM it closes its connections before it ends, so that clients go to its successor with their next request instead of waiting for a server that is gone.
 
 The command line of `bud-client` lives in `rose_bud::cli`, and the `rose` server binary exposes the same code as `rose bud keygen`, `rose bud pubkey` and `rose bud client ...`. In `rose`, the server side is an inbound of type `bud` in the JSON config (see the README of `rose-server`).
 
@@ -212,7 +218,7 @@ Unit tests live in `tests/unit/` (compiled into the library). The integration te
 
 ## Limitations
 
-Not implemented yet: the control stream (statistics, rate updates), the passthrough lane for inner QUIC, classified datagram scheduling, Retry under load, a persistent or shared replay cache, per-user replay cache quotas, traffic shaping profiles, port hopping, the h3 appearance. Brutal does not lower a rate that the path cannot carry, has no rate below 0.525 Mbit/s, and its caps only apply to clients that declare a rate. What a client sends in its first flight is held by the server until the client has proven that it is live, so a client that speaks first saves the handshake round trip but not the one after it. IPv6 is implemented but was never run. See section 12 of [`PROTOCOL.md`](PROTOCOL.md) for the complete list.
+Not implemented yet: the control stream (statistics, rate updates), the passthrough lane for inner QUIC, classified datagram scheduling, Retry under load, a persistent or shared replay cache, per-user replay cache quotas, traffic shaping profiles, the h3 appearance. Port hopping does not hide anything: whoever watches the path sees the same client address move between ports of the same server (section 10 of the specification). Brutal does not lower a rate that the path cannot carry, has no rate below 0.525 Mbit/s, and its caps only apply to clients that declare a rate. What a client sends in its first flight is held by the server until the client has proven that it is live, so a client that speaks first saves the handshake round trip but not the one after it. IPv6 is implemented but was never run. See section 12 of [`PROTOCOL.md`](PROTOCOL.md) for the complete list.
 
 ## License
 

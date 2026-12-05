@@ -1,8 +1,10 @@
 //! The Bud client: one UDP socket and one QUIC connection per [`BudConnector::connect`].
 
 use crate::config::{BUD_VERSION, BudTransport, MAX_CLIENT_HELLO};
+use crate::congestion::AckWitness;
 use crate::crypto;
 use crate::flight::INITIAL_DCID_LEN;
+use crate::hop::{Hop, HopConfig, HopMemory, HopShared, HopStats, random_below};
 use crate::keys::{Deployment, ServerPublicKey, UserKey};
 use crate::mask::{Mask, Shape};
 use crate::packet::BudCipher;
@@ -42,6 +44,17 @@ pub struct BudConnectorConfig {
     pub handshake_timeout: Duration,
     /// Local address to bind; defaults to the wildcard address of the server's family.
     pub bind_addr: Option<SocketAddr>,
+    /// Port hopping: datagrams go to changing ports of the server, which has to accept
+    /// on all of them. The port of [`BudConnectorConfig::server_addr`] must be in the
+    /// set; it is the port the connection is known by, not necessarily one that is
+    /// used first. `None`: one port.
+    ///
+    /// A port that stops answering is left by the datagram rule alone (see
+    /// [`HopConfig::silence`]). The acknowledgement rule, which also notices a port on
+    /// which only the client's direction is blocked, is run by
+    /// [`BudClient`](crate::BudClient); whoever uses the connector directly can run
+    /// it with [`BudConnection::hop_stats`] and its own traffic in mind, or do without.
+    pub hop: Option<HopConfig>,
 }
 
 impl BudConnectorConfig {
@@ -59,12 +72,17 @@ impl BudConnectorConfig {
             transport: BudTransport::client_default(),
             handshake_timeout: Duration::from_secs(10),
             bind_addr: None,
+            hop: None,
         }
     }
 }
 
 /// Client-side socket filter: only datagrams from the server, in this protocol version,
 /// reach quinn, and only for as long as the one connection of this socket can use them.
+///
+/// For a client with a port set the socket presents every datagram from the server's
+/// address and a port of the set under the server address used here, so the filter is
+/// the same.
 ///
 /// The second half matters because of what quinn does with a packet that belongs to no
 /// connection. An endpoint without a server configuration answers an Initial-typed
@@ -213,6 +231,26 @@ impl BudConnector {
         socket: std::net::UdpSocket,
         config: BudConnectorConfig,
     ) -> Result<BudConnecting> {
+        Self::connect_remembering(socket, config, Arc::default())
+    }
+
+    /// Like [`BudConnector::connect`], with the ports earlier connections left as dead.
+    pub(crate) async fn connect_with_memory(
+        config: BudConnectorConfig,
+        memory: Arc<HopMemory>,
+    ) -> Result<BudConnecting> {
+        let bind_addr = config.bind_addr.unwrap_or(match config.server_addr {
+            SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+            SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        });
+        Self::connect_remembering(std::net::UdpSocket::bind(bind_addr)?, config, memory)
+    }
+
+    fn connect_remembering(
+        socket: std::net::UdpSocket,
+        config: BudConnectorConfig,
+        memory: Arc<HopMemory>,
+    ) -> Result<BudConnecting> {
         if config.client_hello.len() > MAX_CLIENT_HELLO {
             return Err(Error::Config("client hello exceeds MAX_CLIENT_HELLO"));
         }
@@ -220,22 +258,45 @@ impl BudConnector {
         if crypto::dh(&crypto::random_array(), config.server_public_key.as_bytes()).is_none() {
             return Err(Error::InvalidKey);
         }
-        let transport = Arc::new(config.transport.build()?);
         let deployment = Deployment::new(&config.server_public_key);
         let outcome = Arc::new(ClientOutcome::default());
+        let hop = match &config.hop {
+            Some(hop) => {
+                hop.validate(config.server_addr.port())?;
+                Some(Hop::new(
+                    config.server_addr,
+                    hop.clone(),
+                    outcome.clone(),
+                    memory,
+                    Instant::now(),
+                    &mut random_below,
+                ))
+            }
+            None => None,
+        };
+        let hop_shared = hop.as_ref().map(|hop| hop.shared().clone());
+        let mut transport = config.transport;
+        if let Some(shared) = &hop_shared {
+            // The controllers report what the server newly acknowledged.
+            transport.congestion = Some(AckWitness::wrap(
+                transport.congestion.take(),
+                shared.clone(),
+            ));
+        }
+        let transport = Arc::new(transport.build()?);
 
         let closed = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(SocketCounters::default());
-        let socket = Arc::new(BudSocket::new(
-            socket,
-            Mask::new(deployment.mask_key()),
-            Arc::new(ClientAdmission {
-                server_addr: config.server_addr,
-                outcome: outcome.clone(),
-                closed: closed.clone(),
-            }),
-            counters,
-        )?);
+        let mask = Mask::new(deployment.mask_key());
+        let admission = Arc::new(ClientAdmission {
+            server_addr: config.server_addr,
+            outcome: outcome.clone(),
+            closed: closed.clone(),
+        });
+        let socket = Arc::new(match hop {
+            Some(hop) => BudSocket::hopping(socket, hop, mask, admission, counters)?,
+            None => BudSocket::new(socket, mask, admission, counters)?,
+        });
 
         let gate = Arc::new(Gate {
             armed: AtomicBool::new(false),
@@ -291,6 +352,7 @@ impl BudConnector {
             endpoint,
             closed,
             handshake_timeout: config.handshake_timeout,
+            hop: hop_shared,
         })
     }
 }
@@ -304,6 +366,7 @@ pub struct BudConnecting {
     endpoint: Endpoint,
     closed: Arc<AtomicBool>,
     handshake_timeout: Duration,
+    hop: Option<Arc<HopShared>>,
 }
 
 impl BudConnecting {
@@ -313,6 +376,16 @@ impl BudConnecting {
     /// by a server that does not accept 0-RTT; see [`BudConnection::zero_rtt_accepted`].
     pub fn connection(&self) -> &quinn::Connection {
         &self.connection
+    }
+
+    /// The hopping state of a client with a port set.
+    pub(crate) fn hop(&self) -> Option<&Arc<HopShared>> {
+        self.hop.as_ref()
+    }
+
+    /// Counters of the port hopping, for a client with a port set.
+    pub fn hop_stats(&self) -> Option<HopStats> {
+        self.hop.as_ref().map(|hop| hop.stats())
     }
 
     /// Lets the first flight go out. Idempotent.
@@ -330,6 +403,7 @@ impl BudConnecting {
             endpoint,
             closed,
             handshake_timeout,
+            hop,
         } = self;
         drop(gate);
         let accepted = match tokio::time::timeout(handshake_timeout, established).await {
@@ -350,6 +424,7 @@ impl BudConnecting {
             server_settings: outcome.settings.get().cloned().unwrap_or_default(),
             zero_rtt_accepted: accepted,
             endpoint,
+            hop,
         })
     }
 }
@@ -372,12 +447,18 @@ pub struct BudConnection {
     /// `false`, streams opened before that point were discarded and must be re-opened.
     pub zero_rtt_accepted: bool,
     endpoint: Endpoint,
+    hop: Option<Arc<HopShared>>,
 }
 
 impl BudConnection {
     /// The client endpoint that owns this connection's UDP socket.
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// Counters of the port hopping, for a client with a port set.
+    pub fn hop_stats(&self) -> Option<HopStats> {
+        self.hop.as_ref().map(|hop| hop.stats())
     }
 }
 

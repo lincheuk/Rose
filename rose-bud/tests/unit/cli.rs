@@ -278,6 +278,7 @@ fn failures_are_reported_with_what_to_check() {
         server: Some("192.0.2.1:443".parse().unwrap()),
         timed_out: true,
         reason: "handshake timed out".into(),
+        ports: 1,
     };
     let line = failure_line("bud-client", &timeout, 0);
     assert!(line.starts_with("bud-client: no connection to the server at 192.0.2.1:443: "));
@@ -288,10 +289,120 @@ fn failures_are_reported_with_what_to_check() {
         server: None,
         timed_out: false,
         reason: "failed to lookup address".into(),
+        ports: 0,
     };
     let line = failure_line("rose bud", &other, 3);
     assert_eq!(
         line,
         "rose bud: no connection to the server: failed to lookup address [3 more since the last report]"
+    );
+}
+
+fn hopping(server: &str, more: &[&str]) -> Result<ClientOptions, String> {
+    let server_key = ServerKeys::generate().public_key().to_base64();
+    let mut list = vec![
+        "--server",
+        server,
+        "--server-key",
+        server_key.as_str(),
+        "--user-secret",
+        "a long random text",
+    ];
+    list.extend_from_slice(more);
+    match parse_args(args(&list))? {
+        Command::Client(options) => Ok(*options),
+        other => panic!("expected the client command, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_port_list_turns_port_hopping_on() {
+    let seconds = Duration::from_secs;
+    // One port: as before.
+    let options = hopping("server.example:443", &[]).unwrap();
+    assert!(options.config.hop.is_none());
+    assert_eq!(options.config.server.port, 443);
+
+    let options = hopping("server.example:443,20000-20063", &[]).unwrap();
+    let hop = options.config.hop.expect("port hopping");
+    assert_eq!(hop.ports.len(), 65);
+    assert_eq!(hop.ports.first(), 443);
+    assert_eq!(
+        options.config.server.port, 443,
+        "the first port names the server"
+    );
+    assert_eq!(options.config.server.host, "server.example");
+    assert_eq!(hop.interval, Some((seconds(24), seconds(36))));
+    assert_eq!(hop.silence, Some(seconds(2)));
+    assert_eq!(hop.first_port, None);
+
+    // An IPv6 literal with a list.
+    let options = hopping("[2001:db8::1]:8443,9000-9001", &[]).unwrap();
+    assert_eq!(options.config.server.host, "2001:db8::1");
+    assert_eq!(options.config.server.port, 8443);
+    assert_eq!(
+        options.config.hop.unwrap().ports.to_string(),
+        "8443,9000-9001"
+    );
+
+    for bad in [
+        "h:", "h:0", "h:1,", "h:20-10", "h:1,x", "h:70000", ":443,444",
+    ] {
+        assert!(hopping(bad, &[]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_hop_options_are_parsed() {
+    let seconds = Duration::from_secs;
+    let server = "h:443,444";
+    let interval = |text: &str| {
+        hopping(server, &["--hop-interval", text])
+            .map(|options| options.config.hop.unwrap().interval)
+    };
+    assert_eq!(interval("30").unwrap(), Some((seconds(24), seconds(36))));
+    assert_eq!(interval("10").unwrap(), Some((seconds(8), seconds(12))));
+    // Twenty per cent below the shortest time allowed would be too short.
+    assert_eq!(interval("5").unwrap(), Some((seconds(5), seconds(6))));
+    assert_eq!(interval("20-60").unwrap(), Some((seconds(20), seconds(60))));
+    assert_eq!(interval("7-7").unwrap(), Some((seconds(7), seconds(7))));
+    assert_eq!(interval("off").unwrap(), None);
+    for bad in [
+        "4", "0", "-3", "60-20", "3-10", "abc", "", "10-", "inf", "nan",
+    ] {
+        assert!(interval(bad).is_err(), "{bad:?}");
+    }
+
+    let silence = |text: &str| {
+        hopping(server, &["--hop-silence", text]).map(|options| options.config.hop.unwrap().silence)
+    };
+    assert_eq!(silence("2").unwrap(), Some(seconds(2)));
+    assert_eq!(silence("1").unwrap(), Some(seconds(1)));
+    assert_eq!(silence("3.5").unwrap(), Some(Duration::from_millis(3500)));
+    for bad in ["0.5", "0", "-1", "x", "inf"] {
+        assert!(silence(bad).is_err(), "{bad:?}");
+    }
+    // Both are meaningless with one port, and say so.
+    for option in [["--hop-interval", "30"], ["--hop-silence", "2"]] {
+        let error = hopping("h:443", &option).unwrap_err();
+        assert!(error.contains("several ports"), "{error}");
+    }
+    assert!(
+        usage("bud-client", "bud-client keygen", "bud-client pubkey").contains("--hop-interval")
+    );
+}
+
+#[test]
+fn a_timeout_names_the_number_of_ports_tried() {
+    let failure = TunnelFailure {
+        server: Some("192.0.2.1:443".parse().unwrap()),
+        timed_out: true,
+        reason: "handshake timed out".into(),
+        ports: 3,
+    };
+    let line = failure_line("bud-client", &failure, 0);
+    assert!(
+        line.contains("handshake timed out on any of the 3 ports tried"),
+        "{line}"
     );
 }

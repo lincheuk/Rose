@@ -312,6 +312,10 @@ where `len16` is a 16-bit length and `i` a single byte.
   |---|---|---|
   | was shut down in an orderly way | at once | at once |
   | was killed, lost its state or changed address | 15 s after it last heard of it | its next keep-alive (15 to 25 s) plus 15 s |
+
+  A client with a port set leaves a port that stopped answering after about 2 seconds
+  (section 8.3) and gives the server up, as above, when no port answered for 15
+  seconds.
 * **ECN.** Senders MUST NOT set ECN codepoints in the IP header.
 
 ### 5.7 Transport parameters and 0-RTT
@@ -464,8 +468,9 @@ Initial packet, by the 0-RTT rule above.
 
 ### 8.2 What a client accepts
 
-A client drops every datagram whose source is not the server address it connected to,
-and long-header packets whose version is not `0x42756401`, whose type is Retry, or
+A client drops every datagram whose source address is not the server's IP address, or
+whose source port is not the server's port or, for a client with a port set (section
+8.3), one of the ports of that set, and long-header packets whose version is not `0x42756401`, whose type is Retry, or
 whose destination connection id is not empty.
 
 A client is as silent as a server towards anything that is not its connection:
@@ -480,6 +485,77 @@ Both rules exist because a QUIC endpoint answers a packet it cannot attribute to
 connection with a stateless reset, and that answer would tell somebody who replays a
 recorded datagram of the server to the client's address that a Bud client is (or was)
 there. A client never sends a stateless reset.
+
+### 8.3 Port sets
+
+A server MAY accept datagrams on several UDP ports of one address, and a client MAY be
+given those ports as a set. Nothing in a datagram changes: no field names the port a
+datagram was sent to, the set is configuration on both sides, and a client without a
+set works with a server that has one (it uses one of the ports).
+
+Server:
+
+* Sections 8 and 8.1 apply to every port. A connection is not bound to a port.
+* A server MUST send each datagram for a client address from the port on which it last
+  received a datagram from that address that passed section 8, and MUST accept the
+  datagrams of a connection on any of its ports at any time.
+
+Client:
+
+* A client with a port set sends each datagram to one port of the set, its **current
+  port**. The first one is drawn uniformly at random from the set, every later one
+  uniformly from the other ports. The choice is not derived from any key and is not
+  signalled. The current port changes only immediately before a datagram is sent to the
+  new one, so a client that has nothing to send does not change port.
+* A client MAY change port on a schedule once the handshake completed (default: after a
+  time drawn uniformly between 24 and 36 seconds, drawn anew for every change).
+* A client SHOULD leave its current port
+  (a) when at least 3 datagrams were sent to it, at least 2 seconds passed since the
+  third, and no datagram from that port was accepted in between (the **datagram
+  rule**); and
+  (b) when frames that must be acknowledged were sent and no packet was newly
+  acknowledged for 2 seconds (the **acknowledgement rule**).
+  Datagrams accepted from other ports of the set are processed, but do not count for
+  (a). Rule (a) notices a port that is blocked in both directions, or towards the
+  client. Rule (b) notices one that is blocked towards the server only: what the
+  server still sends keeps arriving from that port, so (a) does not apply, but nothing
+  the client sends is acknowledged.
+* A client SHOULD pass over a port it left under (a) or (b) for 600 seconds, once the
+  port chosen after it answered, while other ports remain. (Without the condition a
+  server that is down would put every port on the list.) When every other port is
+  passed over, the next one is drawn from all of them.
+* The rules apply during the handshake as well: a client whose first port is dead
+  retransmits its first flight to another port. The scheduled change does not.
+
+Neither QUIC endpoint is told about a change. For the server a change of port is not a
+change of the client's address, unless something on the path derives the client's
+source port from the destination port (a symmetric address mapping, or a redirect rule
+on the server's host that leads several ports to one): then every change is a
+connection migration (section 10) with its path validation, and a change during the
+handshake makes the attempt fail. A server that listens on the ports itself avoids
+the second case.
+
+The two rules only work while the client sends. A client that only receives (a
+download, whose acknowledgements ask for no acknowledgement themselves, or a UDP flow
+that only arrives) sends the probe of section 15.2 about once per second while data
+arrives, and once more after it stopped.
+
+**The first datagram on a new port.** After seconds on a port that carries one
+direction only, the sender of the data has a full congestion window, and its QUIC
+retransmission timer has backed off to seconds: left alone, the client's first
+datagram to the new port, or the server's first one from it, would be that timer's.
+So both sides send at once, past the congestion window:
+
+* A client that leaves a port under rule (b) SHOULD send a probe (section 15.2) to the
+  new port right away.
+* A server that receives a datagram of a connection on another port than the one it
+  last heard that client on SHOULD at once send what it has to send (acknowledgements
+  included), and a probe after it. The acknowledgement of that probe is what tells a
+  server with nothing left to send that its last packets were lost.
+
+Each of the two is bounded to a few packets (this implementation: 2 to 3, at most once
+in 250 ms per connection), since a change of the server's reply port can be forced from
+outside (section 10).
 
 ## 9. Replay protection
 
@@ -542,7 +618,30 @@ than the amplification limit of section 8 allows.
   authenticated client is of course answered. The first means that whoever can replay
   a recorded packet of a live connection from another address, before the server has
   seen that packet, gets one datagram sent to that address. A duplicate of a packet
-  the server already processed gets nothing.
+  the server already processed gets nothing. Behind a symmetric address mapping or a
+  redirect rule, every change of port of a client with a port set (section 8.3) is
+  such a migration.
+* **Port sets: the reply port can be moved.** A short-header datagram passes section 8
+  on every port when its connection id carries a valid check value, and every user of
+  the deployment holds such ids and the mask key. A user who can send datagrams with
+  another client's source address can therefore make the server answer that client
+  from another port of the set, until the client's next datagram; reading the path is
+  not needed. A client behind an address mapping that only admits ports it sent to
+  then hears nothing until it sends again: its next acknowledgement, the probe of
+  section 15.2 after a second or so, or its keep-alive. Each such move also makes
+  the server send a few packets past its congestion window, at most every 250 ms.
+* **Port sets: what an observer can do.** A change of port is visible: the same client
+  address continues an established exchange with a new port of the same server without
+  a handshake-sized datagram, and all ports a client uses are linked by its unchanged
+  source address. Whoever blocks the port in use sees the client continue on another
+  about 2 seconds later, and can enumerate the set by repeating that. The migration
+  exception above applies on every port of the set, so a packet withheld and replayed
+  from another address confirms a port as a member. A port set is a remedy against
+  the blocking or throttling of single ports and of long-lived flows; it hides
+  nothing.
+* **Port sets: a block of one direction.** A block of one port towards the server is
+  noticed by the acknowledgement rule only while the client asks for acknowledgements;
+  a client that only receives relies on the probe.
 * **Length and timing.** The first three datagrams of a connection are at least 1200
   bytes long, as in QUIC, and the client's first datagram is between 1200 and 1232
   bytes. The mask hides contents, not sizes or timing.
@@ -563,6 +662,11 @@ than the amplification limit of section 8 allows.
 | minimum first datagram | 1200 bytes |
 | initial UDP payload size | 1232 bytes |
 | finish byte | `0x01` |
+| port set: datagram rule | 3 datagrams, then 2 s without an answer (default) |
+| port set: acknowledgement rule | 2 s without a newly acknowledged packet (default) |
+| port set: scheduled change | every 24 to 36 s (default) |
+| port set: a dead port is passed over for | 600 s |
+| port set: ports a server listens on | at most 1024 (this implementation) |
 
 Labels, all ASCII: `Bud_NKhpsk_25519_ChaChaPoly_BLAKE2s`, `bud prologue`, `bud 0rtt`,
 `bud hs c`, `bud hs s`, `bud app c`, `bud app s`, `bud exp`, `bud key`, `bud iv`,
@@ -588,8 +692,7 @@ Not implemented in this crate:
   buckets for the first packets, keep-alive jitter derived from `DK`). The only
   shaping is the per-packet padding jitter of section 6. The first datagram is padded
   by QUIC to 1200 bytes, or is longer (up to 1232) when early data fills it.
-* **Port hopping, the h3 appearance, multi-socket sharding** (no shard number in
-  connection ids).
+* **The h3 appearance, multi-socket sharding** (no shard number in connection ids).
 * **Remembered path MTU.** Every connection starts at 1232 bytes and probes upwards;
   a client does not remember what an earlier connection on the same network found.
 
@@ -676,6 +779,23 @@ Deviations from the design document:
   window has 25 ms of slack to make up for a peer that does the same. The window
   never goes below ten packets. The lowest rate is 65 536 bytes per second. Brutal
   connections send without segmentation offload.
+* **Port hopping.** The design changes port on a timer and leaves the listening side
+  to a firewall rule. Here (section 8.3) the server listens on the port set itself,
+  with one socket per port, because a redirect rule turns every change into a
+  migration and breaks a change during the handshake; the rule remains possible for
+  sets too large to listen on. The client keeps one local socket, so that a change is
+  invisible to QUIC. The sequence of ports is random and not derived from a key, since
+  nothing needs to predict it. The two rules for a dead port and the probe are
+  additions: a timer alone leaves a client on a blocked port for half a minute. So is
+  what both sides send at once after a change that a rule asked for (section 8.3):
+  without it the transfer resumed with QUIC's next retransmission timer, which was
+  measured 4 to 9 seconds after the block. With it, on a loopback path of 20 ms and
+  the default 2 seconds of silence, nothing was carried for 2.1 to 2.4 seconds when
+  the port of an upload was blocked, and for 3.2 to 3.7 seconds when that of a
+  download was (1.2 to 1.4 seconds if only the direction towards the server was
+  blocked), with one change of port each time (`tests/hopping.rs`).
+  IPv4-mapped addresses are not unmapped: a client that reaches an IPv4 server
+  through a dual-stack socket is not recognised as answered.
 
 Implementation notes that matter when changing the QUIC library (quinn-proto 0.11.19):
 
@@ -719,6 +839,25 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   library to it. The poller polls its timer outside tokio's cooperative budget.
   `Endpoint::rebind` is not used; it would replace the poller and lose an armed
   wake-up.
+* Port sets (section 8.3) rely on the following. (1) The library keys a connection by
+  the remote address and ignores the local one, so that a server's sockets can share
+  one endpoint and the client's wrapper can replace the destination port (and the
+  source port of what arrives) without the library noticing. (2)
+  `UdpPoller::poll_writable` is called before each `try_send`; the wrapper remembers
+  in a thread-local which socket refused a datagram and waits for that one. (3)
+  `Controller::on_ack` is called once per newly acknowledged packet; the
+  acknowledgement rule counts those calls through a wrapper around the congestion
+  controller. (4) The library builds no packet that asks for an acknowledgement, and
+  while data waits no acknowledgement either, when `Controller::window` is not above
+  the bytes in flight: the same wrapper answers `u64::MAX` until `on_sent` was called
+  twice, to let the first packets out after a change of port (a window that large also
+  switches the library's pacer off for those packets). The server keeps, per client address, the socket it last heard from
+  (65 536 entries by default, the oldest makes room, an entry lapses after the idle
+  timeout; `BudStats::reply_ports_evicted`); a client whose entry is gone is answered
+  from the first port until it sends again. A listener reads its ports in turn, at
+  most 16 batches from one before the next, and reports to the library the smallest
+  segmentation limit of its sockets. The tests in `tests/hopping.rs` MUST be re-run
+  for every library upgrade.
 * The server relies on the library never answering a first Initial packet once the
   rules of section 8 passed, on `ignore` being silent, and on duplicate packet numbers
   being discarded before any other processing. The tests in `tests/silence.rs`
@@ -848,7 +987,8 @@ the stream was opened, answering `0x06`.
 
 UDP is relayed in QUIC DATAGRAM frames (RFC 9221). A client that did not set feature
 bit 0 in its hello, or a server whose settings say that it does not relay UDP, MUST
-NOT send datagrams, and the peer ignores any that arrive.
+NOT send datagrams other than the probe of section 15.2, and the peer ignores any that
+arrive.
 
 ### 15.1 Sessions and flows
 
@@ -882,9 +1022,26 @@ control  = varint(flow id << 2 | 3) || operation (1)
 
 `address` is the address of section 14. `payload` is the UDP payload, to the end of
 the datagram; it may be empty. `bind` is a flow identifier that the sender binds to
-this session and address, or 0 for none. The operations are `0x01` FlowAck and `0x02`
-FlowReset; a control datagram with any other operation, and a datagram that cannot be
-parsed, is dropped.
+this session and address, or 0 for none. The operations are `0x01` FlowAck, `0x02`
+FlowReset and `0x03` Probe; a control datagram with any other operation, and a
+datagram that cannot be parsed, is dropped.
+
+A **Probe** names flow identifier 0 (the datagram is the two bytes `03 03`) and has no
+effect at the receiver beyond the acknowledgement of the packet that carries it. Both
+sides of a deployment with a port set (section 8.3) send it, whether or not UDP is
+relayed:
+
+* A client with a port set sends one when relay data (STREAM or DATAGRAM frames)
+  arrived since its last probe and it sent nothing that asks for an acknowledgement
+  for a time drawn uniformly between 1 and 1.5 seconds, unless something it sent is
+  still waiting for its acknowledgement. That gives the acknowledgement rule something
+  to judge while the client only receives, and it opens the address mapping of a
+  client whose reply port was moved (section 10). An idle tunnel sends none.
+* A client sends one as the first datagram to a port it moved to under the
+  acknowledgement rule, and a server sends one to a client it hears on another port
+  than before (section 8.3).
+
+A receiver that predates the operation drops it, with the same effect.
 
 ### 15.3 Flow identifiers
 
@@ -1133,7 +1290,9 @@ below that which arrives from the peer, or a user's limit below it, is paced at
 | padding in a request or response | at most 4096 bytes |
 | flow table size | default 1024, at most 65536 |
 | datagram forms | 0 compact, 1 full, 2 fragment, 3 control |
-| control operations | `0x01` FlowAck, `0x02` FlowReset |
+| control operations | `0x01` FlowAck, `0x02` FlowReset, `0x03` Probe |
+| probe of a client with a port set | when data arrived and it asked for no acknowledgement for 1 to 1.5 s |
+| packets sent at once after a change of port | 2 to 3, at most once in 250 ms per connection |
 | FlowAck repetition | at most once per 20 ms and flow |
 | FlowReset limit | burst 16, 20 per second, 100 ms per flow |
 | flow identifier reuse | not before 5 s without use |

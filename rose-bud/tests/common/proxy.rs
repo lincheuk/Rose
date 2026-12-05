@@ -246,6 +246,8 @@ pub struct ProxyServer {
     pub dialer: Arc<RecordingDialer>,
     pub listener: Arc<BudListener>,
     pub addr: SocketAddr,
+    /// The addresses of all ports the server listens on, `addr` first.
+    pub ports: Vec<SocketAddr>,
     pub public_key: ServerPublicKey,
     /// The key of user `alice`.
     pub user_key: UserKey,
@@ -262,6 +264,11 @@ impl ProxyServer {
 
     /// Like [`ProxyServer::start`], letting the caller adjust the configuration.
     pub async fn start_with(adjust: impl FnOnce(&mut BudServerConfig)) -> Self {
+        Self::start_ports(1, adjust).await
+    }
+
+    /// A server that listens on `count` loopback ports as one listener.
+    pub async fn start_ports(count: usize, adjust: impl FnOnce(&mut BudServerConfig)) -> Self {
         let keys = ServerKeys::generate();
         let public_key = keys.public_key();
         let user_key = UserKey::generate();
@@ -273,7 +280,14 @@ impl ProxyServer {
         adjust(&mut config);
         let dialer = Arc::new(RecordingDialer::default());
         let server = BudServer::with_dialer(config, dialer.clone()).expect("server");
-        let listener = server.bind().await.expect("bind");
+        let sockets: Vec<std::net::UdpSocket> = (0..count)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        let ports: Vec<SocketAddr> = sockets
+            .iter()
+            .map(|socket| socket.local_addr().unwrap())
+            .collect();
+        let listener = server.bind_sockets(sockets).expect("bind");
         let addr = listener.local_addr();
         let connections = Arc::new(Mutex::new(Vec::new()));
         let task = tokio::spawn({
@@ -297,6 +311,7 @@ impl ProxyServer {
             dialer,
             listener,
             addr,
+            ports,
             public_key,
             user_key,
             connections,

@@ -6,8 +6,8 @@
 use crate::protocol::MAX_PADDING;
 use crate::socks5::{Socks5Options, serve_socks5};
 use crate::{
-    BudCipher, BudClient, BudClientConfig, CongestionControl, MIN_BRUTAL_RATE, QuicPolicy,
-    ServerKeys, ServerPublicKey, TunnelFailure, UserKey,
+    BudCipher, BudClient, BudClientConfig, CongestionControl, HopConfig, MIN_BRUTAL_RATE, PortSet,
+    QuicPolicy, ServerKeys, ServerPublicKey, TunnelFailure, UserKey,
 };
 use rose_core::Endpoint;
 use std::io::Write as _;
@@ -20,7 +20,14 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const OPTIONS: &str = "\
 Options:
   --listen ADDR:PORT      local SOCKS5 address (default 127.0.0.1:1080)
-  --server HOST:PORT      Bud server (UDP)
+  --server HOST:PORTS     Bud server (UDP). PORTS is a port, or a list of ports and
+                          ranges such as 443,20000-20063: the client then changes
+                          between these ports, all of which the server must accept on
+  --hop-interval TIME     with several ports: seconds on one port. 30 (default) means
+                          24 to 36, drawn per change; 20-60 gives the range; off
+                          changes port only when the one in use stops answering
+  --hop-silence SECONDS   with several ports: leave a port that did not answer for this
+                          long (default 2, at least 1; above the path's round-trip time)
   --server-key KEY        the server's public key (base64)
   --user-key KEY          this user's key (base64)
   --user-secret TEXT      derive this user's key from a high-entropy secret instead
@@ -69,16 +76,71 @@ pub struct ClientOptions {
     pub socks: Socks5Options,
 }
 
-fn parse_endpoint(text: &str) -> Result<Endpoint, String> {
-    let (host, port) = text
+/// Parses `HOST:PORTS`. The endpoint carries the first port listed.
+fn parse_endpoint(text: &str) -> Result<(Endpoint, PortSet), String> {
+    let (host, ports) = text
         .rsplit_once(':')
         .ok_or_else(|| format!("{text}: expected HOST:PORT"))?;
-    let port = port.parse().map_err(|_| format!("{text}: invalid port"))?;
+    let ports = PortSet::parse(ports).map_err(|e| format!("{text}: invalid port ({e})"))?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     if host.is_empty() {
         return Err(format!("{text}: empty host"));
     }
-    Ok(Endpoint::new(host, port))
+    Ok((Endpoint::new(host, ports.first()), ports))
+}
+
+/// The shortest time on one port the command line accepts.
+const MIN_HOP_INTERVAL: f64 = 5.0;
+
+/// Parses `--hop-interval`: `SECONDS` (20 % either way), `MIN-MAX` or `off`.
+fn parse_hop_interval(text: &str) -> Result<Option<(Duration, Duration)>, String> {
+    if text == "off" {
+        return Ok(None);
+    }
+    let seconds = |part: &str| -> Result<f64, String> {
+        match part.trim().parse::<f64>() {
+            Ok(seconds) if seconds.is_finite() && seconds >= MIN_HOP_INTERVAL => Ok(seconds),
+            Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Err(format!(
+                "--hop-interval {text}: at least {MIN_HOP_INTERVAL} seconds"
+            )),
+            _ => Err(format!(
+                "--hop-interval {text}: expected SECONDS, MIN-MAX or off"
+            )),
+        }
+    };
+    let (low, high) = match text.split_once('-') {
+        Some((low, high)) => (seconds(low)?, seconds(high)?),
+        None => {
+            let middle = seconds(text)?;
+            ((middle * 0.8).max(MIN_HOP_INTERVAL), middle * 1.2)
+        }
+    };
+    if low > high {
+        return Err(format!(
+            "--hop-interval {text}: the range ends before it starts"
+        ));
+    }
+    let duration = |seconds: f64| {
+        Duration::try_from_secs_f64(seconds)
+            .map_err(|_| format!("--hop-interval {text}: out of range"))
+    };
+    Ok(Some((duration(low)?, duration(high)?)))
+}
+
+/// Parses `--hop-silence`.
+fn parse_hop_silence(text: &str) -> Result<Duration, String> {
+    match text.parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() && seconds >= 1.0 => {
+            Duration::try_from_secs_f64(seconds)
+                .map_err(|_| format!("--hop-silence {text}: out of range"))
+        }
+        Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => {
+            Err(format!("--hop-silence {text}: at least 1 second"))
+        }
+        _ => Err(format!(
+            "--hop-silence {text}: expected a number of seconds"
+        )),
+    }
 }
 
 /// Parses a rate in Mbit/s into bytes per second. Zero stands for "not set"; anything
@@ -142,6 +204,7 @@ fn parse_client_options(
         ("127.0.0.1:1080".to_string(), None, None, None);
     let (mut congestion, mut up, mut down, mut quic) = (CongestionControl::default(), 0, 0, None);
     let (mut zero_rtt, mut cipher, mut padding) = (true, None, 0u16);
+    let (mut hop_interval, mut hop_silence) = (None, None);
     let mut socks = Socks5Options::default();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -149,6 +212,8 @@ fn parse_client_options(
             "-h" | "--help" => return Ok(None),
             "--listen" => listen = value()?,
             "--server" => server = Some(parse_endpoint(&value()?)?),
+            "--hop-interval" => hop_interval = Some(parse_hop_interval(&value()?)?),
+            "--hop-silence" => hop_silence = Some(parse_hop_silence(&value()?)?),
             "--server-key" => {
                 server_key = Some(
                     ServerPublicKey::from_base64(&value()?)
@@ -204,7 +269,7 @@ fn parse_client_options(
             other => return Err(format!("unknown option {other}")),
         }
     }
-    let server = server.ok_or("--server is required")?;
+    let (server, ports) = server.ok_or("--server is required")?;
     let server_key = server_key.ok_or("--server-key is required")?;
     let user_key = user_key.ok_or("--user-key or --user-secret is required")?;
     let mut config = BudClientConfig::new(server, server_key, user_key)
@@ -213,6 +278,22 @@ fn parse_client_options(
         .with_zero_rtt(zero_rtt);
     config.quic = quic;
     config.request_padding = padding;
+    if ports.len() > 1 {
+        let mut hop = HopConfig::new(ports);
+        if let Some(interval) = hop_interval {
+            hop.interval = interval;
+        }
+        if let Some(silence) = hop_silence {
+            hop.silence = Some(silence);
+        }
+        config.hop = Some(hop);
+    } else if hop_interval.is_some() || hop_silence.is_some() {
+        return Err(
+            "--hop-interval and --hop-silence need several ports in --server \
+             (HOST:443,20000-20063)"
+                .into(),
+        );
+    }
     if let Some(cipher) = cipher {
         config.cipher = cipher;
     }
@@ -254,6 +335,9 @@ fn failure_line(name: &str, failure: &TunnelFailure, suppressed: u64) -> String 
         None => format!("{name}: no connection to the server: "),
     };
     line.push_str(&failure.reason);
+    if failure.timed_out && failure.ports > 1 {
+        line.push_str(&format!(" on any of the {} ports tried", failure.ports));
+    }
     if failure.timed_out {
         // A Bud server does not answer what it cannot verify, so a timeout is all
         // there is to see of every one of these.

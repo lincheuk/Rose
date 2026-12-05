@@ -63,6 +63,10 @@ impl Process {
             .rsplit_once("listening on ")
             .unwrap_or_else(|| panic!("unexpected first line: {line:?}"))
             .1
+            // A server on several ports goes on with "and N more ports".
+            .split(' ')
+            .next()
+            .unwrap_or_default()
             .parse()
             .expect("address");
         Self {
@@ -607,6 +611,88 @@ async fn keygen_output_runs_a_server_and_a_client() {
         .await
         .expect("recv");
     assert_eq!(&buffer[..len], packet);
+}
+
+/// The two binaries with a port list: the server listens on every port of it, a client
+/// that knows one port works as before, and a client that knows the list changes
+/// between the ports while it relays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_port_list_runs_a_server_and_a_hopping_client() {
+    use common::hoprelay::{HopRelay, Nat, Way};
+
+    let keys = ServerKeys::generate();
+    let user = UserKey::generate();
+    // Three ports that are free right now.
+    let ports: Vec<u16> = {
+        let held: Vec<std::net::UdpSocket> = (0..3)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        held.iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect()
+    };
+    let list = |ports: &[u16]| {
+        let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
+        ports.join(",")
+    };
+    let server = Process::start(
+        env!("CARGO_BIN_EXE_bud-server"),
+        &[
+            "--listen".to_string(),
+            format!("127.0.0.1:{}", list(&ports)),
+            "--key".to_string(),
+            keys.secret_base64(),
+            "--user".to_string(),
+            format!("erin:{}", user.to_base64()),
+        ],
+    )
+    .await;
+    assert_eq!(server.addr.port(), ports[0]);
+    let first = server.stderr.lock().unwrap()[0].clone();
+    assert!(first.ends_with("and 2 more ports"), "{first}");
+
+    let target = TcpTarget::start(TargetMode::Echo).await;
+    let address = socks_address("127.0.0.1", target.addr.port());
+    let echo = async |client: &Process, seed: u64| {
+        let (stream, code, _) = socks_request(client.addr, 0x01, &address).await;
+        assert_eq!(code, 0x00);
+        let data = Lcg(seed).bytes(100_000);
+        assert_eq!(hash(&echo_through(stream, &data).await), hash(&data));
+    };
+
+    // A client that only knows the last port of the list.
+    let last = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[2]));
+    let single = Process::start(
+        env!("CARGO_BIN_EXE_bud-client"),
+        &Process::client_args(last, &keys.public_key(), &user),
+    )
+    .await;
+    echo(&single, 1).await;
+
+    // A client with the list, through a relay that shows which ports it uses.
+    let servers = ports
+        .iter()
+        .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, *port)))
+        .collect();
+    let relay = HopRelay::start(servers, Nat::Plain, Duration::from_millis(5)).await;
+    let mut args = Process::client_args(relay.addr, &keys.public_key(), &user);
+    args[3] = format!("127.0.0.1:{}", list(&relay.front));
+    args.extend(["--hop-interval".to_string(), "5".to_string()]);
+    let hopping = Process::start(env!("CARGO_BIN_EXE_bud-client"), &args).await;
+    // 5 means 4 to 6 seconds on a port: 14 seconds hold at least two changes.
+    let started = std::time::Instant::now();
+    let mut seed = 2;
+    while started.elapsed() < Duration::from_secs(14) {
+        echo(&hopping, seed).await;
+        seed += 1;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let used = relay.ports_used(Way::Up);
+    assert!(used.len() >= 2, "ports used: {used:?}");
+    // The answers came from the ports the client was on.
+    assert_eq!(relay.ports_used(Way::Down), used);
+    assert!(hopping.log().is_empty(), "{:?}", hopping.log());
+    assert!(server.log().is_empty(), "{:?}", server.log());
 }
 
 /// A SOCKS5 server that cannot accept for lack of file descriptors waits for better

@@ -162,7 +162,7 @@ async fn send_masks_every_segment_and_strips_ecn() {
     let (socket, counters) = socket();
     let receiver = PlainReceiver::new();
     let destination = receiver.io.local_addr().unwrap();
-    socket.io.writable().await.unwrap();
+    socket.ports[0].io.writable().await.unwrap();
 
     let segments = [plain(120, 0x40, 1), plain(120, 0xc0, 2), plain(50, 0x41, 3)];
     // Shown with `--nocapture`: which code path this machine exercises.
@@ -224,7 +224,7 @@ async fn unmaskable_datagrams_are_never_sent() {
     let (socket, counters) = socket();
     let receiver = PlainReceiver::new();
     let destination = receiver.io.local_addr().unwrap();
-    socket.io.writable().await.unwrap();
+    socket.ports[0].io.writable().await.unwrap();
 
     // 20 bytes cannot be masked; a 40-byte long header cannot either.
     for contents in [plain(20, 0x40, 1), plain(40, 0xc0, 1)] {
@@ -272,7 +272,7 @@ async fn receive_path_end_to_end() {
     let (sender, _) = socket();
     let (receiver, counters) = socket();
     let destination = receiver.local_addr().unwrap();
-    sender.io.writable().await.unwrap();
+    sender.ports[0].io.writable().await.unwrap();
 
     let datagrams = [
         plain(200, 0x40, 1),
@@ -320,7 +320,7 @@ async fn receive_path_end_to_end() {
     assert_eq!(got, [datagrams[0].clone(), datagrams[2].clone()]);
     assert_eq!(count(&counters.received), 3);
     assert_eq!(count(&counters.dropped), 1);
-    assert!(receiver.may_fragment() == receiver.state.may_fragment());
+    assert!(receiver.may_fragment() == receiver.ports[0].state.may_fragment());
     assert!(receiver.max_receive_segments() >= 1);
     assert!(format!("{receiver:?}").contains("BudSocket"));
 }
@@ -374,7 +374,7 @@ fn poll(poller: &mut Pin<Box<WritePoller>>, waker: &Arc<CountingWaker>) -> Poll<
 /// A poller on a socket that is known to be writable.
 async fn writable_poller() -> Pin<Box<WritePoller>> {
     let (socket, _) = socket();
-    socket.io.writable().await.unwrap();
+    socket.ports[0].io.writable().await.unwrap();
     Box::pin(WritePoller {
         socket,
         pending: None,
@@ -418,7 +418,7 @@ async fn poller_arms_the_posted_wake_up_and_still_reports_the_socket() {
 
     // The same through the trait object quinn holds.
     let (socket, _) = socket();
-    socket.io.writable().await.unwrap();
+    socket.ports[0].io.writable().await.unwrap();
     let mut poller = socket.create_io_poller();
     let waker = Arc::new(CountingWaker::default());
     let mut controller = empty_pacer();
@@ -537,4 +537,395 @@ async fn poller_arms_the_timer_with_the_task_budget_used_up() {
     })
     .await
     .expect("the test body");
+}
+
+/// Admits everything.
+struct AdmitAll;
+
+impl Admission for AdmitAll {
+    fn admit(&self, _shape: Shape, _datagram: &[u8], _remote: SocketAddr) -> bool {
+        true
+    }
+}
+
+fn addr(text: &str) -> SocketAddr {
+    text.parse().unwrap()
+}
+
+#[test]
+fn the_reply_table_follows_a_client_from_port_to_port() {
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let (alice, bob) = (addr("192.0.2.1:5000"), addr("192.0.2.2:5000"));
+    // Nobody is known: everybody is answered from the first socket.
+    assert_eq!(replies.get(alice), 0);
+    replies.heard_at(alice, 0, 0);
+    assert_eq!(replies.len(), 0, "the first socket needs no entry");
+    replies.heard_at(alice, 3, 1);
+    assert_eq!((replies.get(alice), replies.get(bob)), (3, 0));
+    replies.heard_at(alice, 5, 2);
+    replies.heard_at(bob, 1, 2);
+    assert_eq!((replies.get(alice), replies.get(bob)), (5, 1));
+    assert_eq!(replies.len(), 2);
+    // Back on the first socket the entry goes.
+    replies.heard_at(alice, 0, 3);
+    assert_eq!((replies.get(alice), replies.len()), (0, 1));
+    // Flow label and scope of an IPv6 address are not part of the key.
+    let plain: SocketAddr = addr("[2001:db8::1]:7000");
+    let labelled = SocketAddr::V6(std::net::SocketAddrV6::new(
+        "2001:db8::1".parse().unwrap(),
+        7000,
+        0x1234,
+        7,
+    ));
+    replies.heard_at(labelled, 2, 4);
+    assert_eq!(replies.get(plain), 2);
+    assert_eq!(replies.evicted(), 0);
+}
+
+#[test]
+fn a_full_reply_table_evicts_and_stays_usable() {
+    let replies = ReplyPorts::new(Duration::from_secs(60), 4);
+    let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
+    for index in 0..4 {
+        replies.heard_at(client(index), 1, 0);
+    }
+    assert_eq!((replies.len(), replies.evicted()), (4, 0));
+    // A fifth client is not turned away: one of the others gives way.
+    replies.heard_at(client(4), 2, 1);
+    assert_eq!((replies.len(), replies.evicted()), (4, 1));
+    assert_eq!(replies.get(client(4)), 2);
+    // The evicted one gets its entry back with its next datagram.
+    let evicted = (0..4)
+        .find(|index| replies.get(client(*index)) == 0)
+        .unwrap();
+    replies.heard_at(client(evicted), 1, 2);
+    assert_eq!(replies.get(client(evicted)), 1);
+    assert_eq!((replies.len(), replies.evicted()), (4, 2));
+    // A known client that moves needs no room.
+    let known = (0..5)
+        .find(|index| replies.get(client(*index)) != 0)
+        .unwrap();
+    replies.heard_at(client(known), 3, 3);
+    assert_eq!((replies.get(client(known)), replies.evicted()), (3, 2));
+}
+
+#[test]
+fn expired_reply_entries_make_room_before_anything_is_evicted() {
+    let replies = ReplyPorts::new(Duration::from_secs(60), 4);
+    let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
+    for index in 0..4 {
+        replies.heard_at(client(index), 1, 0);
+    }
+    // One of them is still there a minute later.
+    replies.heard_at(client(2), 1, 61);
+    replies.heard_at(client(9), 2, 61);
+    assert_eq!(replies.evicted(), 0);
+    assert_eq!(replies.len(), 2);
+    assert_eq!((replies.get(client(2)), replies.get(client(9))), (1, 2));
+    assert_eq!(replies.get(client(0)), 0);
+}
+
+/// A connection that asked for it is kicked when its client is heard on another socket
+/// than before, and only then.
+#[test]
+fn a_change_of_socket_kicks_the_connection_of_that_client() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let (client, other) = (addr("198.51.100.7:4000"), addr("198.51.100.8:4000"));
+    // Every step gets a kick of its own: one kick is not given twice in a moment.
+    let watch = |remote| {
+        let kick = Arc::new(PathKick::default());
+        replies.watch(remote, &kick);
+        kick
+    };
+
+    // On the first socket from the start: nothing changes.
+    let kick = watch(client);
+    replies.heard_at(client, 0, 1);
+    assert!(!kick.open());
+    // To another socket.
+    replies.heard_at(client, 2, 2);
+    assert!(kick.open());
+    // Staying there, and what another client does, changes nothing.
+    let kick = watch(client);
+    replies.heard_at(client, 2, 3);
+    replies.heard_at(other, 1, 3);
+    replies.heard_at(other, 0, 4);
+    assert!(!kick.open());
+    // On to a third socket, and back to the first.
+    replies.heard_at(client, 1, 5);
+    assert!(kick.open());
+    let kick = watch(client);
+    replies.heard_at(client, 0, 6);
+    assert!(kick.open());
+    assert_eq!(replies.len(), 0);
+
+    // A connection that ended is forgotten with its client's next move.
+    let kick = watch(client);
+    drop(kick);
+    replies.heard_at(client, 1, 7);
+    assert!(replies.paths.lock().unwrap().is_empty());
+    assert_eq!(replies.get(client), 1);
+}
+
+#[test]
+fn the_segmentation_limit_only_falls() {
+    assert_eq!(fold_gso(64, 64), 64);
+    assert_eq!(fold_gso(64, 1), 1);
+    assert_eq!(fold_gso(1, 64), 1);
+    assert_eq!(fold_gso(usize::MAX, 10), 10);
+    assert_eq!(fold_gso(8, 0), 1, "a limit is at least one datagram");
+}
+
+#[test]
+fn socket_buffers_shrink_with_the_number_of_ports() {
+    assert_eq!(socket_buffer(1), 8 << 20);
+    assert_eq!(socket_buffer(64), 8 << 20);
+    assert_eq!(socket_buffer(128), 4 << 20);
+    assert_eq!(socket_buffer(512), 1 << 20);
+    assert_eq!(socket_buffer(1024), 1 << 20);
+    assert_eq!(socket_buffer(0), 8 << 20);
+}
+
+/// Reads until `want` datagrams arrived or nothing came for 300 ms; returns the
+/// datagrams with the address quinn would see.
+async fn read_all(socket: &BudSocket, want: usize) -> Vec<(Vec<u8>, SocketAddr)> {
+    let mut got = Vec::new();
+    while got.len() < want {
+        let mut storage = vec![vec![0u8; 65535]; 4];
+        let mut metas = [RecvMeta::default(); 4];
+        let mut bufs: Vec<IoSliceMut<'_>> =
+            storage.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+        let polled = tokio::time::timeout(
+            Duration::from_millis(300),
+            std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut metas)),
+        )
+        .await;
+        drop(bufs);
+        let Ok(count) = polled else { break };
+        for (buf, meta) in storage.iter().zip(&metas).take(count.unwrap()) {
+            if meta.len > 0 {
+                for datagram in buf[..meta.len].chunks(meta.stride) {
+                    got.push((datagram.to_vec(), meta.addr));
+                }
+            }
+        }
+    }
+    got
+}
+
+async fn plain_send(socket: &BudSocket, destination: SocketAddr, datagram: &[u8]) {
+    for port in &socket.ports {
+        port.io.writable().await.unwrap();
+    }
+    socket
+        .try_send(&Transmit {
+            destination,
+            ecn: None,
+            contents: datagram,
+            segment_size: None,
+            src_ip: None,
+        })
+        .unwrap();
+}
+
+/// A server on three ports reads all of them through one socket, and answers each
+/// client from the port it was last heard on.
+#[tokio::test]
+async fn a_listener_on_several_ports_answers_from_the_port_last_heard() {
+    let sockets: Vec<std::net::UdpSocket> = (0..3)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<SocketAddr> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+    let counters = Arc::new(SocketCounters::default());
+    let server = BudSocket::listening(
+        sockets,
+        ReplyPorts::new(Duration::from_secs(60), 16),
+        Mask::new(&KEY),
+        Arc::new(RejectMarked),
+        counters.clone(),
+    )
+    .unwrap();
+    assert_eq!(server.port_count(), 3);
+    assert_eq!(server.local_addr().unwrap(), ports[0]);
+    assert!(server.max_transmit_segments() >= 1);
+
+    let (client, _) = socket();
+    let client_addr = client.local_addr().unwrap();
+    let peer = tokio::net::UdpSocket::from_std({
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    })
+    .unwrap();
+
+    // One datagram to each port; all of them come out of the one socket.
+    for (index, port) in ports.iter().enumerate() {
+        plain_send(&client, *port, &plain(100 + index, 0x40, index as u8)).await;
+    }
+    let mut got = read_all(&server, 3).await;
+    got.sort();
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|(_, from)| *from == client_addr));
+    // Heard last on the third port: answered from there.
+    plain_send(&client, ports[2], &plain(90, 0x40, 9)).await;
+    assert_eq!(read_all(&server, 1).await.len(), 1);
+    assert_eq!(server.replies().unwrap().get(client_addr), 2);
+    let mut buf = [0u8; 2048];
+    let reply = async |server: &BudSocket, to: SocketAddr, peer: &tokio::net::UdpSocket| {
+        plain_send(server, to, &plain(80, 0x40, 1)).await;
+        let mut buf = [0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf))
+            .await
+            .expect("a reply")
+            .unwrap()
+            .1
+    };
+    // A client nobody heard of is answered from the first port.
+    assert_eq!(
+        reply(&server, peer.local_addr().unwrap(), &peer).await,
+        ports[0]
+    );
+    // The known one from its port; a datagram the filter dropped does not move it.
+    plain_send(&client, ports[1], &plain(90, 0x40, 0xee)).await;
+    assert!(read_all(&server, 1).await.is_empty());
+    assert_eq!(server.replies().unwrap().get(client_addr), 2);
+    // Back on the first port, the entry goes.
+    plain_send(&client, ports[0], &plain(90, 0x40, 3)).await;
+    assert_eq!(read_all(&server, 1).await.len(), 1);
+    assert_eq!(server.replies().unwrap().len(), 0);
+    let _ = &mut buf;
+    assert!(format!("{server:?}").contains("sockets: 3"));
+}
+
+/// A socket set does not starve a quiet port behind a busy one, and a poller on it
+/// only waits for a socket that refused a datagram.
+#[tokio::test]
+async fn every_port_of_a_listener_gets_read() {
+    let sockets: Vec<std::net::UdpSocket> = (0..4)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<SocketAddr> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+    let server = Arc::new(
+        BudSocket::listening(
+            sockets,
+            ReplyPorts::new(Duration::from_secs(60), 16),
+            Mask::new(&KEY),
+            Arc::new(AdmitAll),
+            Arc::default(),
+        )
+        .unwrap(),
+    );
+    let (client, _) = socket();
+    // Nothing to read at first: every socket's waker gets registered.
+    assert!(read_all(&server, 1).await.is_empty());
+    for round in 0..40u8 {
+        // Most of it to one port, one datagram to another.
+        for index in 0..5u8 {
+            plain_send(&client, ports[1], &plain(100, 0x40, index)).await;
+        }
+        plain_send(
+            &client,
+            ports[usize::from(round % 4)],
+            &plain(60, 0x40, round),
+        )
+        .await;
+    }
+    let got = read_all(&server, 240).await;
+    assert_eq!(got.len(), 240);
+    assert_eq!(got.iter().filter(|(data, _)| data.len() == 60).count(), 40);
+
+    // Nothing refused a datagram on this thread: the poller does not wait.
+    let waker = Arc::new(CountingWaker::default());
+    let mut poller: Pin<Box<dyn UdpPoller>> = server.clone().create_io_poller();
+    let std_waker = Waker::from(waker.clone());
+    let mut cx = Context::from_waker(&std_waker);
+    assert!(matches!(
+        poller.as_mut().poll_writable(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    // One that did is waited for (and is writable again at once here).
+    BLOCKED.set(Some(2));
+    let polled = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)),
+    )
+    .await
+    .expect("writable");
+    assert!(polled.is_ok());
+    assert_eq!(BLOCKED.take(), None);
+}
+
+/// A client with a port set: datagrams go to the port in use, and everything from a
+/// port of the server's set is presented under the address quinn connected to.
+#[tokio::test]
+async fn a_hopping_client_sends_to_its_port_and_takes_every_port_of_the_set() {
+    use crate::hop::{Hop, HopConfig};
+    use crate::ports::PortSet;
+    use crate::session::ClientOutcome;
+
+    // Three "server ports" and one port that is not in the set.
+    let servers: Vec<Arc<BudSocket>> = (0..4).map(|_| socket().0).collect();
+    let addrs: Vec<SocketAddr> = servers.iter().map(|s| s.local_addr().unwrap()).collect();
+    let set = format!(
+        "{},{},{}",
+        addrs[0].port(),
+        addrs[1].port(),
+        addrs[2].port()
+    );
+    let mut config = HopConfig::new(PortSet::parse(&set).unwrap());
+    config.interval = None;
+    config.first_port = Some(addrs[1].port());
+    let canonical = addrs[0];
+    let hop = Hop::new(
+        canonical,
+        config,
+        Arc::new(ClientOutcome::default()),
+        Arc::default(),
+        Instant::now(),
+        &mut random_below,
+    );
+    let shared = hop.shared().clone();
+    let counters = Arc::new(SocketCounters::default());
+    let client = BudSocket::hopping(
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        hop,
+        Mask::new(&KEY),
+        Arc::new(AdmitAll),
+        counters.clone(),
+    )
+    .unwrap();
+    assert!(client.hop().is_some());
+    let client_addr = client.local_addr().unwrap();
+
+    // quinn sends to the address it connected to; the datagram goes to the port in use.
+    plain_send(&client, canonical, &plain(100, 0x40, 1)).await;
+    assert_eq!(read_all(&servers[1], 1).await.len(), 1);
+    assert!(read_all(&servers[0], 1).await.is_empty());
+
+    // From the port in use: delivered under the canonical address, and an answer.
+    plain_send(&servers[1], client_addr, &plain(70, 0x40, 2)).await;
+    let got = read_all(&client, 1).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1, canonical);
+    // From another port of the set: delivered the same way.
+    plain_send(&servers[2], client_addr, &plain(71, 0x40, 3)).await;
+    let got = read_all(&client, 1).await;
+    assert_eq!((got.len(), got[0].1), (1, canonical));
+    // From a port outside the set: under its own address, for the filter to drop.
+    plain_send(&servers[3], client_addr, &plain(72, 0x40, 4)).await;
+    let got = read_all(&client, 1).await;
+    assert_eq!((got.len(), got[0].1), (1, addrs[3]));
+
+    // Only the datagram from the port in use counted as an answer: three more
+    // datagrams and two seconds would be needed to leave the port, and the request of
+    // the tunnel does it at once.
+    assert_eq!(shared.stats().current_port, addrs[1].port());
+    shared.request_leave(shared.generation());
+    plain_send(&client, canonical, &plain(100, 0x40, 5)).await;
+    let now = shared.stats().current_port;
+    assert_ne!(now, addrs[1].port());
+    assert_eq!(shared.stats().unacked, 1);
+    let index = addrs.iter().position(|addr| addr.port() == now).unwrap();
+    assert_eq!(read_all(&servers[index], 1).await.len(), 1);
 }

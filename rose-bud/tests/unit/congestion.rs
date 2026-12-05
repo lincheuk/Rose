@@ -754,3 +754,134 @@ fn builds_brutal_tells_the_factories_apart() {
     let quinn_bbr: SharedControllerFactory = Arc::new(quinn::congestion::BbrConfig::default());
     assert!(!builds_brutal(&quinn_bbr));
 }
+
+/// The wrapper a client with a port set puts around its controller: it counts what
+/// the peer newly acknowledged and is the wrapped controller in everything else.
+/// `on_ack` itself cannot be called from here (the library's round-trip estimator has
+/// no public constructor); that every newly acknowledged packet is counted is held by
+/// `tests/hopping.rs`, where a transfer on a healthy port must not leave it.
+#[test]
+fn the_ack_witness_is_otherwise_the_wrapped_controller() {
+    use crate::hop::{Hop, HopConfig};
+    use crate::ports::PortSet;
+
+    let hop = Hop::new(
+        "192.0.2.1:443".parse().unwrap(),
+        HopConfig::new(PortSet::parse("443,444").unwrap()),
+        Arc::default(),
+        Arc::default(),
+        Instant::now(),
+        &mut crate::hop::random_below,
+    );
+    let shared = hop.shared().clone();
+    let now = Instant::now();
+
+    for (inner, kind) in [
+        (Some(bbr_factory()), "bbr"),
+        (Some(cubic_factory()), "cubic"),
+        (None, "cubic"),
+        (
+            Some(BrutalFactory::new(1_000_000) as SharedControllerFactory),
+            "brutal",
+        ),
+    ] {
+        let plain = inner.clone().unwrap_or_else(cubic_factory).build(now, MTU);
+        let factory = AckWitness::wrap(inner, shared.clone());
+        let mut controller = factory.clone().build(now, MTU);
+        assert_eq!(controller.window(), plain.window(), "{kind}");
+        assert_eq!(
+            controller.initial_window(),
+            plain.initial_window(),
+            "{kind}"
+        );
+        controller.on_sent(now, 1200, 1);
+        controller.on_end_acks(now, 0, false, Some(2));
+        controller.on_congestion_event(now, now, false, 1200);
+        controller.on_mtu_update(1300);
+        assert_eq!(
+            shared.acked(),
+            0,
+            "{kind}: none of these is an acknowledgement"
+        );
+        // What a connection reports as its controller is the wrapped one, also for a
+        // clone.
+        let any = controller.clone_box().into_any();
+        match kind {
+            "bbr" => assert!(any.is::<crate::bbr::Bbr>()),
+            "brutal" => assert!(any.is::<Brutal>()),
+            _ => assert!(any.is::<quinn::congestion::Cubic>()),
+        }
+        assert_eq!(builds_brutal(&factory), kind == "brutal");
+        let _ = controller.metrics();
+    }
+    // Leftovers of the Brutal controller above must not leak into other tests.
+    let _ = take_pacing_wake();
+}
+
+/// A kick opens the window of a wrapped controller for a few packets, whatever the
+/// controller says, and not twice in a row.
+#[test]
+fn a_kick_lets_a_few_packets_past_a_closed_window() {
+    let now = Instant::now();
+    for (inner, kind) in [
+        (Some(bbr_factory()), "bbr"),
+        (None, "cubic"),
+        (
+            Some(BrutalFactory::new(1_000_000) as SharedControllerFactory),
+            "brutal",
+        ),
+    ] {
+        let kick = Arc::new(PathKick::default());
+        let factory = AckWitness::kicked(inner, kick.clone());
+        let mut controller = factory.clone().build(now, MTU);
+        let closed = controller.window();
+        assert!(closed < u64::MAX / 2, "{kind}");
+        assert!(!kick.open());
+
+        assert!(kick.kick(), "{kind}");
+        assert_eq!(controller.window(), u64::MAX, "{kind}");
+        // A clone (quinn clones the controller for a new path) sees the same kick.
+        assert_eq!(controller.clone_box().window(), u64::MAX, "{kind}");
+        for sent in 0..KICK_PACKETS {
+            assert_eq!(controller.window(), u64::MAX, "{kind}: packet {sent}");
+            controller.on_sent(now, 1200, u64::from(sent));
+        }
+        assert!(!kick.open(), "{kind}");
+        assert!(controller.window() < u64::MAX / 2, "{kind}");
+        // More packets do not take the count below zero.
+        controller.on_sent(now, 1200, 9);
+        assert!(!kick.open());
+
+        // Not again within a moment: a peer whose reply port somebody moves back and
+        // forth must not be made to send a stream of packets.
+        assert!(!kick.kick(), "{kind}");
+        assert!(!kick.open(), "{kind}");
+        assert_eq!(builds_brutal(&factory), kind == "brutal");
+    }
+    let kick = PathKick::default();
+    assert!(kick.kick());
+    std::thread::sleep(KICK_INTERVAL + Duration::from_millis(20));
+    assert!(kick.kick());
+    let _ = take_pacing_wake();
+}
+
+/// The task that follows a kick with a probe is woken once per kick, also by a kick
+/// that came before it waited.
+#[tokio::test]
+async fn a_kick_wakes_whoever_waits_for_it() {
+    let kick = Arc::new(PathKick::default());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), kick.kicked())
+            .await
+            .is_err()
+    );
+    assert!(kick.kick());
+    tokio::time::timeout(Duration::from_secs(5), kick.kicked())
+        .await
+        .expect("the kick before the wait");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), kick.kicked())
+            .await
+            .is_err()
+    );
+}

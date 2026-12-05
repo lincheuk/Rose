@@ -2,7 +2,7 @@
 
 use rose_bud::rose_core::Endpoint;
 use rose_bud::{
-    BudServer, BudServerConfig, BudUser, CongestionControl, MIN_BRUTAL_RATE, QuicPolicy,
+    BudServer, BudServerConfig, BudUser, CongestionControl, MIN_BRUTAL_RATE, PortSet, QuicPolicy,
     ServerKeys, UserKey,
 };
 use std::process::ExitCode;
@@ -12,7 +12,9 @@ Usage:
   bud-server --key PRIVATE_KEY (--user NAME:KEY | --user-secret NAME:TEXT)... [options]
 
 Options:
-  --listen ADDR:PORT        UDP address to listen on (default 0.0.0.0:443)
+  --listen ADDR:PORTS       UDP address to listen on (default 0.0.0.0:443). PORTS is a
+                            port, or a list of ports and ranges such as 443,20000-20063
+                            (at most 1024 ports) for clients that change port
   --key PRIVATE_KEY         the server's private key (base64, from `bud-client keygen`)
   --user NAME:KEY           a user and its key (base64); may be repeated
   --user-secret NAME:TEXT   a user whose key is derived from a high-entropy secret
@@ -27,15 +29,19 @@ Options:
   --no-udp                  do not relay UDP
   --no-zero-rtt             do not accept requests in the first flight";
 
-fn parse_endpoint(text: &str) -> Result<Endpoint, String> {
-    let (host, port) = text
+/// Parses `ADDR:PORTS`. The endpoint carries the first port listed; the set is `None`
+/// for a single port. Port 0 on its own lets the system pick one.
+fn parse_endpoint(text: &str) -> Result<(Endpoint, Option<PortSet>), String> {
+    let (host, ports) = text
         .rsplit_once(':')
         .ok_or_else(|| format!("{text}: expected ADDR:PORT"))?;
-    let port = port.parse().map_err(|_| format!("{text}: invalid port"))?;
-    Ok(Endpoint::new(
-        host.trim_start_matches('[').trim_end_matches(']'),
-        port,
-    ))
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if ports.trim() == "0" {
+        return Ok((Endpoint::new(host, 0), None));
+    }
+    let ports = PortSet::parse(ports).map_err(|e| format!("{text}: invalid port ({e})"))?;
+    let endpoint = Endpoint::new(host, ports.first());
+    Ok((endpoint, (ports.len() > 1).then_some(ports)))
 }
 
 /// Parses a rate in Mbit/s into bytes per second. Zero stands for "not set"; anything
@@ -57,14 +63,14 @@ fn parse_rate(text: &str) -> Result<u64, String> {
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, String> {
-    let mut listen = Endpoint::new("0.0.0.0", 443);
+    let (mut listen, mut hop_ports) = (Endpoint::new("0.0.0.0", 443), None);
     let (mut keys, mut users) = (None, Vec::new());
     let (mut congestion, mut max_send, mut recv) = (CongestionControl::default(), None, 0);
     let (mut udp, mut zero_rtt, mut advice) = (true, true, QuicPolicy::Auto);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
-            "--listen" => listen = parse_endpoint(&value()?)?,
+            "--listen" => (listen, hop_ports) = parse_endpoint(&value()?)?,
             "--key" => {
                 keys = Some(
                     ServerKeys::from_base64(&value()?)
@@ -115,6 +121,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
         );
     }
     Ok(BudServerConfig::new(listen, keys, users)
+        .with_hop_ports(hop_ports)
         .with_congestion(congestion)
         .with_max_send_rate(max_send)
         .with_recv_rate(recv)
@@ -126,7 +133,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
 async fn run(config: BudServerConfig) -> Result<(), String> {
     let server = BudServer::new(config).map_err(|e| e.to_string())?;
     let listener = server.bind().await.map_err(|e| e.to_string())?;
-    eprintln!("bud-server: listening on {}", listener.local_addr());
+    match listener.stats().ports {
+        1 => eprintln!("bud-server: listening on {}", listener.local_addr()),
+        ports => eprintln!(
+            "bud-server: listening on {} and {} more ports",
+            listener.local_addr(),
+            ports - 1
+        ),
+    }
     // On SIGINT and SIGTERM every connection is closed with a CONNECTION_CLOSE, so that
     // clients open a new one at once instead of sending into the void until they give
     // the old one up.

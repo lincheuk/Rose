@@ -176,3 +176,134 @@ fn rates_below_the_lowest_brutal_rate_are_rejected() {
         }
     }
 }
+
+#[test]
+fn the_acknowledgement_rule_needs_frames_sent_and_nothing_acknowledged() {
+    let start = Instant::now();
+    let at = |millis: u64| start + Duration::from_millis(millis);
+    let silence = Duration::from_secs(2);
+    let mut watch = AckWatch::new(0, 10, 100);
+    // Nothing sent: however long, nothing to judge.
+    assert_eq!(watch.check(0, 10, 100, at(60_000), silence), None);
+    assert!(!watch.outstanding());
+    // Frames go out and acknowledgements come in: fine.
+    for step in 0..50u64 {
+        assert_eq!(
+            watch.check(
+                0,
+                10 + step,
+                100 + step * 3,
+                at(60_000 + step * 100),
+                silence
+            ),
+            None
+        );
+    }
+    // From here on nothing is acknowledged while frames keep going out.
+    let base = 65_000;
+    assert_eq!(watch.check(0, 59, 300, at(base), silence), None);
+    assert!(watch.outstanding());
+    assert_eq!(watch.check(0, 59, 301, at(base + 1000), silence), None);
+    assert_eq!(watch.check(0, 59, 301, at(base + 1999), silence), None);
+    // Two seconds after the first of them: leave the port of generation 0. Once.
+    assert_eq!(watch.check(0, 59, 302, at(base + 2000), silence), Some(0));
+    assert!(!watch.outstanding());
+    assert_eq!(watch.check(0, 59, 302, at(base + 2100), silence), None);
+    assert_eq!(watch.check(0, 59, 302, at(base + 9000), silence), None);
+}
+
+#[test]
+fn the_acknowledgement_rule_starts_afresh_on_a_new_port_and_on_an_acknowledgement() {
+    let start = Instant::now();
+    let at = |millis: u64| start + Duration::from_millis(millis);
+    let silence = Duration::from_secs(2);
+    let mut watch = AckWatch::new(0, 0, 0);
+    assert_eq!(watch.check(0, 0, 5, at(0), silence), None);
+    // An acknowledgement just in time.
+    assert_eq!(watch.check(0, 1, 6, at(1900), silence), None);
+    assert!(!watch.outstanding());
+    assert_eq!(watch.check(0, 1, 7, at(2000), silence), None);
+    // The datagram rule changed the port meanwhile: the new port gets its own time.
+    assert_eq!(watch.check(1, 1, 8, at(3900), silence), None);
+    assert!(!watch.outstanding());
+    assert_eq!(watch.check(1, 1, 9, at(4000), silence), None);
+    assert_eq!(watch.check(1, 1, 9, at(5999), silence), None);
+    assert_eq!(watch.check(1, 1, 9, at(6000), silence), Some(1));
+    // The request was taken (generation 2); the port after it is dead as well.
+    assert_eq!(watch.check(2, 1, 10, at(6100), silence), None);
+    assert_eq!(watch.check(2, 1, 11, at(6200), silence), None);
+    assert_eq!(watch.check(2, 1, 11, at(8200), silence), Some(2));
+}
+
+#[test]
+fn a_probe_is_due_when_data_arrived_and_nothing_asked_for_an_acknowledgement() {
+    let start = Instant::now();
+    let at = |millis: u64| start + Duration::from_millis(millis);
+    let pause = || Duration::from_millis(1200);
+    let mut watch = ProbeWatch::new(7, at(0));
+    // A tunnel that never carried relay data sends nothing, whatever it sends itself.
+    for millis in (0..60_000).step_by(100) {
+        assert!(!watch.check(0, 7 + millis / 20_000, false, at(millis), pause));
+    }
+    // Data arrives while the client's last frame that asked for an acknowledgement
+    // is long ago: a probe at once. (The first pause is the longest of the range.)
+    assert!(watch.check(5, 9, false, at(60_000), pause));
+    // The probe is such a frame. More data keeps arriving: one probe per pause length.
+    assert!(!watch.check(6, 10, false, at(60_100), pause));
+    for millis in (60_200..61_300).step_by(100) {
+        assert!(!watch.check(6 + millis, 10, false, at(millis), pause));
+    }
+    assert!(watch.check(70_000, 10, false, at(61_300), pause));
+    assert!(!watch.check(70_001, 11, false, at(61_400), pause));
+    // The data stops: one more probe, for what arrived after the last one.
+    assert!(!watch.check(70_001, 11, false, at(62_500), pause));
+    assert!(watch.check(70_001, 11, false, at(62_600), pause));
+    for millis in (62_700..120_000).step_by(100) {
+        assert!(!watch.check(70_001, 12, false, at(millis), pause));
+    }
+    // A client that sends by itself needs none: every frame of its own that asks for
+    // an acknowledgement puts the probe off.
+    for millis in (120_000..130_000).step_by(100) {
+        assert!(!watch.check(
+            80_000 + millis,
+            13 + millis / 1000,
+            false,
+            at(millis),
+            pause
+        ));
+    }
+    // Nor while something of the client's is waiting for its acknowledgement anyway.
+    assert!(!watch.check(300_000, 142, true, at(132_000), pause));
+    assert!(!watch.check(300_000, 142, true, at(133_000), pause));
+    assert!(watch.check(300_000, 142, false, at(133_100), pause));
+    assert!(!watch.check(300_000, 142, false, at(133_200), pause));
+}
+
+#[test]
+fn a_port_set_is_checked_with_the_configuration() {
+    use crate::ports::PortSet;
+    let config = |server: &str| {
+        BudClientConfig::new(
+            Endpoint::new(server, 443),
+            crate::ServerKeys::generate().public_key(),
+            UserKey::generate(),
+        )
+    };
+    let mut hopping = config("server.example");
+    hopping.hop = Some(HopConfig::new(PortSet::parse("443,20000-20003").unwrap()));
+    assert!(hopping.validate().is_ok());
+    // The server's port has to be one of the set, for every address given.
+    hopping.server_addresses = vec!["192.0.2.1:443".parse().unwrap()];
+    assert!(hopping.validate().is_ok());
+    hopping
+        .server_addresses
+        .push("192.0.2.2:444".parse().unwrap());
+    assert!(hopping.validate().is_err());
+    let mut outside = config("server.example");
+    outside.hop = Some(HopConfig::new(PortSet::parse("20000-20003").unwrap()));
+    assert!(outside.validate().is_err());
+    let mut single = config("server.example");
+    single.hop = Some(HopConfig::new(PortSet::parse("443").unwrap()));
+    assert!(single.validate().is_err());
+    assert_eq!(crate::udp::probe().as_ref(), [0x03, 0x03]);
+}

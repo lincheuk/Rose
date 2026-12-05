@@ -41,6 +41,8 @@ pub struct Accepted {
 pub struct EchoServer {
     pub listener: Arc<BudListener>,
     pub addr: SocketAddr,
+    /// The addresses of all ports the server listens on, `addr` first.
+    pub ports: Vec<SocketAddr>,
     pub public_key: ServerPublicKey,
     pub user_key: UserKey,
     pub accepted: Arc<Mutex<Vec<Accepted>>>,
@@ -59,16 +61,27 @@ impl EchoServer {
 
     /// Like [`EchoServer::start`], letting the caller adjust the configuration.
     pub fn start_with(adjust: impl FnOnce(&mut BudListenerConfig)) -> Self {
+        Self::start_ports(1, adjust)
+    }
+
+    /// A server that listens on `count` loopback ports as one listener.
+    pub fn start_ports(count: usize, adjust: impl FnOnce(&mut BudListenerConfig)) -> Self {
         let keys = ServerKeys::generate();
         let public_key = keys.public_key();
         let user_key = UserKey::generate();
         let mut config =
             BudListenerConfig::new(keys, vec![BudUser::new("alice", user_key.clone())]);
         adjust(&mut config);
-        let listener = Arc::new(
-            BudListener::bind("127.0.0.1:0".parse().unwrap(), config).expect("bind server"),
-        );
+        let sockets: Vec<std::net::UdpSocket> = (0..count)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("bind server"))
+            .collect();
+        let ports: Vec<SocketAddr> = sockets
+            .iter()
+            .map(|socket| socket.local_addr().unwrap())
+            .collect();
+        let listener = Arc::new(BudListener::from_sockets(sockets, config).expect("start server"));
         let addr = listener.local_addr();
+        assert_eq!(addr, ports[0]);
         let accepted = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(Mutex::new(Vec::new()));
         let confirmed = Arc::new(Mutex::new(Vec::new()));
@@ -99,6 +112,7 @@ impl EchoServer {
         Self {
             listener,
             addr,
+            ports,
             public_key,
             user_key,
             accepted,
@@ -584,4 +598,5 @@ pub mod spec {
     }
 }
 
+pub mod hoprelay;
 pub mod proxy;

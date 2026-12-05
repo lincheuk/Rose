@@ -7,6 +7,7 @@ use crate::congestion::{
     is_configurable_rate,
 };
 use crate::connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
+use crate::hop::{HopConfig, HopMemory, HopShared, HopStats};
 use crate::protocol::{
     DEFAULT_FLOW_TABLE_SIZE, FEATURE_UDP, Hello, MAX_FLOW_TABLE_SIZE, MAX_PADDING, Settings,
     encode_tcp_request, random_padding,
@@ -101,6 +102,11 @@ pub struct BudClientConfig {
     pub flow_table_size: u32,
     /// Packets buffered for a UDP session whose owner is not reading.
     pub udp_queue: usize,
+    /// Port hopping: every connection sends to changing ports of the server, which has
+    /// to accept on all of them, and leaves a port that stops answering. The port of
+    /// [`BudClientConfig::server`] (and of every address in
+    /// [`BudClientConfig::server_addresses`]) must be in the set. `None`: one port.
+    pub hop: Option<HopConfig>,
 }
 
 impl BudClientConfig {
@@ -124,6 +130,7 @@ impl BudClientConfig {
             bind_addr: None,
             flow_table_size: DEFAULT_FLOW_TABLE_SIZE,
             udp_queue: 1024,
+            hop: None,
         }
     }
 
@@ -189,6 +196,12 @@ impl BudClientConfig {
         if self.handshake_timeout.is_zero() {
             return Err(Error::Config("handshake_timeout must be non-zero"));
         }
+        if let Some(hop) = &self.hop {
+            hop.validate(self.server.port)?;
+            for address in &self.server_addresses {
+                hop.validate(address.port())?;
+            }
+        }
         Ok(())
     }
 }
@@ -205,6 +218,9 @@ pub struct TunnelFailure {
     pub timed_out: bool,
     /// The error, as text.
     pub reason: String,
+    /// How many ports of the server the attempt sent to: 1 unless the client has a
+    /// port set, 0 when nothing was sent.
+    pub ports: u32,
 }
 
 /// Progress of a tunnel's handshake.
@@ -252,11 +268,13 @@ struct Shared {
     sessions: Mutex<HashMap<u64, mpsc::Sender<UdpDelivery>>>,
     route: Mutex<Route>,
     failures: watch::Sender<Option<TunnelFailure>>,
+    /// Ports that connections with a port set left as dead.
+    hop_memory: Arc<HopMemory>,
 }
 
 impl Shared {
     /// Records an attempt that ended before its handshake completed.
-    fn failed(&self, server: Option<SocketAddr>, error: &Error) {
+    fn failed(&self, server: Option<SocketAddr>, error: &Error, ports: u32) {
         self.route
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -265,6 +283,7 @@ impl Shared {
             server,
             timed_out: matches!(error, Error::HandshakeTimeout),
             reason: error.to_string(),
+            ports,
         }));
     }
 
@@ -294,6 +313,10 @@ struct Tunnel {
     budget: DatagramBudget,
     /// UDP datagrams sent before the handshake completed, while that is undecided.
     early_datagrams: Mutex<Option<Vec<Bytes>>>,
+    /// The hopping state of a connection with a port set.
+    hop: Option<Arc<HopShared>>,
+    /// After how long without an acknowledgement the port in use is left.
+    hop_silence: Option<Duration>,
 }
 
 impl Tunnel {
@@ -389,7 +412,12 @@ impl Tunnel {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take();
-                    shared_.failed(Some(this.server_addr), &error);
+                    // A connection with a port set went over a port more for every
+                    // change.
+                    let ports = this.hop.as_ref().map_or(1, |hop| {
+                        u32::try_from(hop.generation() + 1).unwrap_or(u32::MAX)
+                    });
+                    shared_.failed(Some(this.server_addr), &error, ports);
                     this.phase.send_replace(Phase::Failed(match error {
                         Error::Connection(reason) => Some(reason),
                         _ => None,
@@ -424,14 +452,24 @@ impl Tunnel {
 
     /// Runs once per second while the tunnel lives: watches for a server that fell
     /// silent, feeds the loss gate behind the `auto` policy and forgets idle flows.
+    /// For a connection with a port set it also keeps the acknowledgement rule and
+    /// sends the probes, at ten times a second.
     async fn maintain(self: Arc<Self>, policy: QuicPolicy, dead_peer_timeout: Option<Duration>) {
         let mut gate = LossGate::new();
         let stats = self.connection.stats();
         let mut previous = stats.path;
         let mut watchdog = Watchdog::new(asked(&stats), stats.udp_rx.datagrams);
         let second = Duration::from_secs(1);
-        let period = dead_peer_timeout.map_or(second, |timeout| {
+        let mut period = dead_peer_timeout.map_or(second, |timeout| {
             (timeout / 4).clamp(Duration::from_millis(50), second)
+        });
+        let hop = self.hop.as_ref().zip(self.hop_silence);
+        let mut watch = hop.map(|(hop, silence)| {
+            period = period.min(HOP_TICK.min(silence / 4).max(Duration::from_millis(10)));
+            (
+                AckWatch::new(hop.generation(), hop.acked(), asked(&stats)),
+                ProbeWatch::new(asked(&stats), Instant::now()),
+            )
         });
         let mut tick = tokio::time::interval(period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -450,6 +488,26 @@ impl Tunnel {
                 // The death notice task does the rest.
                 self.kill();
                 return;
+            }
+            if let (Some((hop, silence)), Some((acks, probes))) = (hop, &mut watch) {
+                let leave = acks.check(hop.generation(), hop.acked(), asked(&stats), now, silence);
+                if let Some(generation) = leave {
+                    // The next datagram goes to another port, and the probe below is
+                    // that datagram: the request lets it past a closed congestion
+                    // window, where it would otherwise wait for QUIC's next loss
+                    // probe, seconds away after seconds of silence.
+                    hop.request_leave(generation);
+                }
+                let progress = stats.frame_rx.stream.wrapping_add(stats.frame_rx.datagram);
+                let sent = asked(&stats);
+                let pause = probes.check(progress, sent, acks.outstanding(), now, || {
+                    random_between(PROBE_PAUSE.0, PROBE_PAUSE.1)
+                });
+                if (leave.is_some() || pause)
+                    && self.connection.send_datagram(crate::udp::probe()).is_ok()
+                {
+                    hop.note_probe();
+                }
             }
             if now.saturating_duration_since(last_second) < second {
                 continue;
@@ -541,6 +599,142 @@ fn asked(stats: &quinn::ConnectionStats) -> u64 {
     ]
     .into_iter()
     .fold(0, u64::wrapping_add)
+}
+
+/// How often the acknowledgement rule of a connection with a port set looks.
+const HOP_TICK: Duration = Duration::from_millis(100);
+
+/// A connection with a port set that received relay data sends a probe when it sent
+/// nothing that asks for an acknowledgement for a time drawn from this range.
+const PROBE_PAUSE: (Duration, Duration) =
+    (Duration::from_millis(1000), Duration::from_millis(1500));
+
+/// The acknowledgement rule of a connection with a port set: frames that must be
+/// acknowledged were sent, and the peer newly acknowledged nothing for some time. Then
+/// the port in use does not carry both directions any more and is left.
+///
+/// Datagrams that arrive say less: a server whose own data stays unacknowledged keeps
+/// sending, also over a port on which nothing of the client's gets through.
+struct AckWatch {
+    /// Changes of port.
+    generation: u64,
+    /// Packets the peer newly acknowledged.
+    acked: u64,
+    /// Frames sent that ask for an acknowledgement.
+    asked: u64,
+    /// When something was first sent that nothing was acknowledged after.
+    unacked_since: Option<Instant>,
+}
+
+impl AckWatch {
+    fn new(generation: u64, acked: u64, asked: u64) -> Self {
+        Self {
+            generation,
+            acked,
+            asked,
+            unacked_since: None,
+        }
+    }
+
+    /// Takes the counters and returns the generation whose port is to be left, once
+    /// per port.
+    fn check(
+        &mut self,
+        generation: u64,
+        acked: u64,
+        asked: u64,
+        now: Instant,
+        silence: Duration,
+    ) -> Option<u64> {
+        if generation != self.generation || acked != self.acked {
+            // A new port gets its own time, whichever rule took the client there.
+            self.generation = generation;
+            self.acked = acked;
+            self.asked = asked;
+            self.unacked_since = None;
+        } else if asked != self.asked {
+            self.asked = asked;
+            self.unacked_since.get_or_insert(now);
+        }
+        if self
+            .unacked_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= silence)
+        {
+            self.unacked_since = None;
+            return Some(self.generation);
+        }
+        None
+    }
+
+    /// Whether something is waiting for its acknowledgement.
+    fn outstanding(&self) -> bool {
+        self.unacked_since.is_some()
+    }
+}
+
+/// Decides when a connection with a port set sends a probe, so that a client that only
+/// receives has something outstanding that the rules for dead ports can judge: when
+/// relay data arrived since the last probe and nothing of the client's asked for an
+/// acknowledgement for a while. A download gets a probe every second or so, and one
+/// more after it stopped. Not a heartbeat: nothing follows that last one until data
+/// moves again.
+///
+/// How long data has been missing is not asked. A server whose own data stays
+/// unacknowledged retransmits it at growing intervals, and each of those arrivals
+/// would look like the end of a pause.
+struct ProbeWatch {
+    /// STREAM and DATAGRAM frames received.
+    progress: u64,
+    /// Relay data arrived since the last probe.
+    pending: bool,
+    /// Frames sent that ask for an acknowledgement, and when that number last changed.
+    asked: u64,
+    asked_at: Instant,
+    /// How long nothing must have asked for an acknowledgement before the next probe.
+    pause: Duration,
+}
+
+impl ProbeWatch {
+    fn new(asked: u64, now: Instant) -> Self {
+        Self {
+            progress: 0,
+            pending: false,
+            asked,
+            asked_at: now,
+            pause: PROBE_PAUSE.1,
+        }
+    }
+
+    /// Takes the number of relay frames received, the number of frames sent that ask
+    /// for an acknowledgement, and whether one of those is still waiting for its
+    /// acknowledgement; returns whether a probe is due.
+    fn check(
+        &mut self,
+        progress: u64,
+        asked: u64,
+        outstanding: bool,
+        now: Instant,
+        pause: impl FnOnce() -> Duration,
+    ) -> bool {
+        if progress != self.progress {
+            self.progress = progress;
+            self.pending = true;
+        }
+        if asked != self.asked {
+            self.asked = asked;
+            self.asked_at = now;
+        }
+        if self.pending
+            && !outstanding
+            && now.saturating_duration_since(self.asked_at) >= self.pause
+        {
+            self.pending = false;
+            self.pause = pause();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Notices a peer that stopped answering.
@@ -689,7 +883,7 @@ impl Inner {
         let server_addr = match self.next_address().await {
             Ok(address) => address,
             Err(error) => {
-                self.shared.failed(None, &error);
+                self.shared.failed(None, &error, 0);
                 return Err(error);
             }
         };
@@ -724,10 +918,12 @@ impl Inner {
         connector.transport = transport;
         connector.handshake_timeout = config.handshake_timeout;
         connector.bind_addr = config.bind_addr;
-        let connecting = match BudConnector::connect(connector).await {
+        connector.hop = config.hop.clone();
+        let memory = self.shared.hop_memory.clone();
+        let connecting = match BudConnector::connect_with_memory(connector, memory).await {
             Ok(connecting) => connecting,
             Err(error) => {
-                self.shared.failed(Some(server_addr), &error);
+                self.shared.failed(Some(server_addr), &error, 0);
                 return Err(error);
             }
         };
@@ -736,7 +932,6 @@ impl Inner {
         Ok(Arc::new(Tunnel {
             connection: connecting.connection().clone(),
             server_addr,
-            connecting: Mutex::new(Some(connecting)),
             established: Mutex::new(None),
             phase: watch::Sender::new(Phase::Handshaking),
             settings: OnceLock::new(),
@@ -752,6 +947,9 @@ impl Inner {
             brutal,
             budget,
             early_datagrams: Mutex::new(Some(Vec::new())),
+            hop: connecting.hop().cloned(),
+            hop_silence: config.hop.as_ref().and_then(|hop| hop.silence),
+            connecting: Mutex::new(Some(connecting)),
         }))
     }
 }
@@ -800,6 +998,7 @@ impl BudClient {
                     sessions: Mutex::new(HashMap::new()),
                     route: Mutex::new(Route::default()),
                     failures: watch::Sender::new(None),
+                    hop_memory: Arc::default(),
                 }),
                 next_session: AtomicU64::new(1),
                 counters: Arc::new(UdpCounters::default()),
@@ -980,9 +1179,18 @@ impl BudClient {
         self.inner.connections_opened.load(Ordering::Relaxed)
     }
 
-    /// The address of the server the current outer connection goes to.
+    /// The address of the server the current outer connection goes to. With a port
+    /// set, its port is the one the server is configured with, not the one in use.
     pub fn server_address(&self) -> Option<SocketAddr> {
         self.inner.live().map(|tunnel| tunnel.server_addr)
+    }
+
+    /// Counters of the port hopping of the current outer connection, for a client with
+    /// a port set.
+    pub fn hop_stats(&self) -> Option<HopStats> {
+        self.inner
+            .live()
+            .and_then(|tunnel| tunnel.hop.as_ref().map(|hop| hop.stats()))
     }
 
     /// Reports every outer connection that could not be established: the value changes

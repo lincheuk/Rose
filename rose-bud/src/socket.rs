@@ -5,18 +5,22 @@
 //! coalescing (GRO) and the don't-fragment setting that path MTU discovery needs all stay
 //! in effect: the mask never changes a datagram's length.
 
+use crate::congestion::PathKick;
+use crate::hop::{Hop, HopShared, random_below};
 use crate::mask::{Mask, Shape};
 use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll, ready};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::task::{Context, Poll, Wake, Waker, ready};
+use std::time::{Duration, Instant};
 use tokio::io::Interest;
 
 /// Decides which received datagrams quinn gets to see.
@@ -41,18 +45,282 @@ pub(crate) struct SocketCounters {
 thread_local! {
     /// Scratch space for masking outgoing batches (quinn lends the plaintext immutably).
     static SEND_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The UDP socket whose send buffer the last `try_send` on this thread found full.
+    /// Only written by a [`BudSocket`] with several sockets; quinn asks the poller on
+    /// the same thread right after the refused send.
+    static BLOCKED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// One bound UDP socket.
+struct Port {
+    io: tokio::net::UdpSocket,
+    state: UdpSocketState,
+    /// With several sockets: queues this socket for reading and wakes the endpoint
+    /// driver.
+    waker: Waker,
+}
+
+/// Which sockets may have something to read. Only built for more than one socket.
+struct Ready {
+    queue: Mutex<VecDeque<usize>>,
+    queued: Vec<AtomicBool>,
+    /// The endpoint driver's waker.
+    driver: Mutex<Option<Waker>>,
+    /// The socket read last and the number of batches read from it in a row.
+    last: AtomicUsize,
+    streak: AtomicU32,
+}
+
+/// Batches read from one socket before the others get their turn.
+const READ_STREAK: u32 = 16;
+
+impl Ready {
+    fn push_back(&self, index: usize) {
+        if !self.queued[index].swap(true, Ordering::AcqRel) {
+            self.queue.lock().unwrap().push_back(index);
+        }
+    }
+
+    fn push_front(&self, index: usize) {
+        if !self.queued[index].swap(true, Ordering::AcqRel) {
+            self.queue.lock().unwrap().push_front(index);
+        }
+    }
+
+    fn pop(&self) -> Option<usize> {
+        let index = self.queue.lock().unwrap().pop_front()?;
+        self.queued[index].store(false, Ordering::Release);
+        Some(index)
+    }
+
+    /// Queues `index` for its next read: in front, so that a socket is emptied before
+    /// the next one is read, unless it had [`READ_STREAK`] batches in a row.
+    fn stay(&self, index: usize) {
+        if self.last.swap(index, Ordering::Relaxed) != index {
+            self.streak.store(0, Ordering::Relaxed);
+        }
+        if self.streak.fetch_add(1, Ordering::Relaxed) + 1 >= READ_STREAK {
+            self.streak.store(0, Ordering::Relaxed);
+            self.push_back(index);
+        } else {
+            self.push_front(index);
+        }
+    }
+}
+
+struct PortWaker {
+    index: usize,
+    ready: Arc<Ready>,
+}
+
+impl Wake for PortWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ready.push_back(self.index);
+        if let Some(waker) = &*self.ready.driver.lock().unwrap() {
+            waker.wake_by_ref();
+        }
+    }
+}
+
+/// For each client address of a server with several sockets, the socket it was last
+/// heard on. Entries exist only for sockets other than the first.
+pub(crate) struct ReplyPorts {
+    map: RwLock<HashMap<SocketAddr, ReplyEntry>>,
+    /// The connections to tell when their client is heard on another socket.
+    paths: Mutex<HashMap<SocketAddr, Weak<PathKick>>>,
+    /// Seconds without a datagram after which an entry may go.
+    ttl: u32,
+    capacity: usize,
+    /// The size at which the next sweep for expired entries runs.
+    sweep_at: AtomicUsize,
+    evicted: AtomicU64,
+    started: Instant,
+}
+
+struct ReplyEntry {
+    index: AtomicU16,
+    /// Seconds since the table was made.
+    seen: AtomicU32,
+}
+
+/// Entries of the reply table of a server; one that is full evicts.
+pub(crate) const REPLY_PORTS_CAPACITY: usize = 65_536;
+
+/// The reply table is not swept for expired entries below this size.
+const REPLY_PORTS_MIN_SWEEP: usize = 1024;
+
+/// The table of connections to kick is not swept for ended ones below this size.
+const PATHS_MIN_SWEEP: usize = 1024;
+
+impl ReplyPorts {
+    pub(crate) fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            map: RwLock::new(HashMap::new()),
+            paths: Mutex::new(HashMap::new()),
+            ttl: ttl.as_secs().min(u64::from(u32::MAX)) as u32,
+            capacity: capacity.max(1),
+            sweep_at: AtomicUsize::new(REPLY_PORTS_MIN_SWEEP),
+            evicted: AtomicU64::new(0),
+            started: Instant::now(),
+        }
+    }
+
+    /// Address and port only: an IPv6 socket address also carries a flow label and a
+    /// scope id.
+    fn key(remote: SocketAddr) -> SocketAddr {
+        SocketAddr::new(remote.ip(), remote.port())
+    }
+
+    fn now(&self) -> u32 {
+        self.started.elapsed().as_secs().min(u64::from(u32::MAX)) as u32
+    }
+
+    /// The socket to answer `remote` from.
+    pub(crate) fn get(&self, remote: SocketAddr) -> usize {
+        self.map
+            .read()
+            .unwrap()
+            .get(&Self::key(remote))
+            .map_or(0, |entry| usize::from(entry.index.load(Ordering::Relaxed)))
+    }
+
+    /// Has `kick` given whenever the client at `remote` is heard on another socket
+    /// than before, for as long as somebody else holds `kick`.
+    pub(crate) fn watch(&self, remote: SocketAddr, kick: &Arc<PathKick>) {
+        let mut paths = self.paths.lock().unwrap();
+        if paths.len() >= PATHS_MIN_SWEEP && paths.len().is_power_of_two() {
+            paths.retain(|_, kick| kick.strong_count() > 0);
+        }
+        paths.insert(Self::key(remote), Arc::downgrade(kick));
+    }
+
+    /// The client at `key` changed socket.
+    fn moved(&self, key: SocketAddr) {
+        let mut paths = self.paths.lock().unwrap();
+        match paths.get(&key).map(Weak::upgrade) {
+            Some(Some(kick)) => {
+                kick.kick();
+            }
+            Some(None) => {
+                paths.remove(&key);
+            }
+            None => {}
+        }
+    }
+
+    /// An admitted datagram from `remote` arrived on socket `index`.
+    fn heard(&self, remote: SocketAddr, index: usize) {
+        self.heard_at(remote, index, self.now());
+    }
+
+    pub(crate) fn heard_at(&self, remote: SocketAddr, index: usize, now: u32) {
+        let key = Self::key(remote);
+        {
+            let map = self.map.read().unwrap();
+            match map.get(&key) {
+                Some(entry) if index != 0 => {
+                    let before = entry.index.swap(index as u16, Ordering::Relaxed);
+                    entry.seen.store(now, Ordering::Relaxed);
+                    drop(map);
+                    if usize::from(before) != index {
+                        self.moved(key);
+                    }
+                    return;
+                }
+                None if index == 0 => return,
+                _ => {}
+            }
+        }
+        let mut map = self.map.write().unwrap();
+        if index == 0 {
+            let known = map.remove(&key).is_some();
+            drop(map);
+            if known {
+                self.moved(key);
+            }
+            return;
+        }
+        if !map.contains_key(&key) {
+            if map.len() >= self.sweep_at.load(Ordering::Relaxed).min(self.capacity) {
+                let ttl = self.ttl;
+                map.retain(|_, entry| {
+                    now.saturating_sub(entry.seen.load(Ordering::Relaxed)) <= ttl
+                });
+                self.sweep_at.store(
+                    (map.len() * 2).max(REPLY_PORTS_MIN_SWEEP),
+                    Ordering::Relaxed,
+                );
+            }
+            // Full of clients that are still there: one of them goes. It gets its entry
+            // back with its next datagram, whereas a client that never got one would
+            // be answered from a port it does not listen to.
+            if map.len() >= self.capacity
+                && let Some(victim) = map.keys().next().copied()
+            {
+                map.remove(&victim);
+                self.evicted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let before = map.insert(
+            key,
+            ReplyEntry {
+                index: AtomicU16::new(index as u16),
+                seen: AtomicU32::new(now),
+            },
+        );
+        drop(map);
+        // From the first socket, or (after a race with another reader) from another one.
+        if before.is_none_or(|entry| usize::from(entry.index.into_inner()) != index) {
+            self.moved(key);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map.read().unwrap().len()
+    }
+
+    pub(crate) fn evicted(&self) -> u64 {
+        self.evicted.load(Ordering::Relaxed)
+    }
+}
+
+/// The segmentation limit of a socket set: the lowest any of its sockets reported.
+/// quinn-udp lowers a socket's limit when a batch failed on it, and that batch is lost.
+pub(crate) fn fold_gso(current: usize, socket: usize) -> usize {
+    current.min(socket).max(1)
 }
 
 pub(crate) struct BudSocket {
-    io: tokio::net::UdpSocket,
-    state: UdpSocketState,
+    /// One for a client and for a server on one port.
+    ports: Vec<Port>,
+    ready: Option<Arc<Ready>>,
+    /// Server on several ports.
+    replies: Option<ReplyPorts>,
+    /// The lowest segmentation limit of the sockets.
+    gso: AtomicUsize,
+    /// Client with a port set.
+    hop: Option<(Arc<HopShared>, Mutex<Hop>)>,
     mask: Mask,
     admission: Arc<dyn Admission>,
     counters: Arc<SocketCounters>,
 }
 
-/// Size requested for the kernel's send and receive buffers of the UDP socket.
+/// Size requested for the kernel's send and receive buffers of a UDP socket.
 const SOCKET_BUFFER: usize = 8 << 20;
+
+/// What the sockets of one set ask for together, as long as each gets at least
+/// [`MIN_SOCKET_BUFFER`].
+const SOCKET_BUFFER_TOTAL: usize = 512 << 20;
+const MIN_SOCKET_BUFFER: usize = 1 << 20;
+
+/// The buffer size each of `sockets` sockets asks for.
+pub(crate) fn socket_buffer(sockets: usize) -> usize {
+    (SOCKET_BUFFER_TOTAL / sockets.max(1)).clamp(MIN_SOCKET_BUFFER, SOCKET_BUFFER)
+}
 
 impl BudSocket {
     /// Wraps a bound UDP socket. Must be called inside a Tokio runtime.
@@ -62,29 +330,122 @@ impl BudSocket {
         admission: Arc<dyn Admission>,
         counters: Arc<SocketCounters>,
     ) -> io::Result<Self> {
-        socket.set_nonblocking(true)?;
-        let state = UdpSocketState::new((&socket).into())?;
-        // The system default (about 200 kB on Linux) overflows within milliseconds at
-        // the rates a tunnel carries, and every overflow is packet loss. Ask for more;
-        // the kernel grants what its limits allow, and a refusal is not an error.
-        if state.recv_buffer_size((&socket).into()).unwrap_or(0) < SOCKET_BUFFER {
-            let _ = state.set_recv_buffer_size((&socket).into(), SOCKET_BUFFER);
+        Self::build(vec![socket], None, None, mask, admission, counters)
+    }
+
+    /// The socket of a client that sends to the ports `hop` chooses.
+    pub(crate) fn hopping(
+        socket: std::net::UdpSocket,
+        hop: Hop,
+        mask: Mask,
+        admission: Arc<dyn Admission>,
+        counters: Arc<SocketCounters>,
+    ) -> io::Result<Self> {
+        Self::build(vec![socket], None, Some(hop), mask, admission, counters)
+    }
+
+    /// The sockets of a server that listens on several ports of one address. Each
+    /// client is answered from the socket it was last heard on; `replies` remembers
+    /// which.
+    pub(crate) fn listening(
+        sockets: Vec<std::net::UdpSocket>,
+        replies: ReplyPorts,
+        mask: Mask,
+        admission: Arc<dyn Admission>,
+        counters: Arc<SocketCounters>,
+    ) -> io::Result<Self> {
+        if sockets.is_empty() || sockets.len() > usize::from(u16::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a listener needs between 1 and 65535 sockets",
+            ));
         }
-        if state.send_buffer_size((&socket).into()).unwrap_or(0) < SOCKET_BUFFER {
-            let _ = state.set_send_buffer_size((&socket).into(), SOCKET_BUFFER);
+        let replies = (sockets.len() > 1).then_some(replies);
+        Self::build(sockets, replies, None, mask, admission, counters)
+    }
+
+    fn build(
+        sockets: Vec<std::net::UdpSocket>,
+        replies: Option<ReplyPorts>,
+        hop: Option<Hop>,
+        mask: Mask,
+        admission: Arc<dyn Admission>,
+        counters: Arc<SocketCounters>,
+    ) -> io::Result<Self> {
+        let ready = (sockets.len() > 1).then(|| {
+            Arc::new(Ready {
+                queue: Mutex::new(VecDeque::with_capacity(sockets.len())),
+                queued: sockets.iter().map(|_| AtomicBool::new(false)).collect(),
+                driver: Mutex::new(None),
+                last: AtomicUsize::new(0),
+                streak: AtomicU32::new(0),
+            })
+        });
+        let buffer = socket_buffer(sockets.len());
+        let mut ports = Vec::with_capacity(sockets.len());
+        let mut gso = usize::MAX;
+        for (index, socket) in sockets.into_iter().enumerate() {
+            socket.set_nonblocking(true)?;
+            let state = UdpSocketState::new((&socket).into())?;
+            // The system default (about 200 kB on Linux) overflows within milliseconds at
+            // the rates a tunnel carries, and every overflow is packet loss. Ask for more;
+            // the kernel grants what its limits allow, and a refusal is not an error.
+            if state.recv_buffer_size((&socket).into()).unwrap_or(0) < buffer {
+                let _ = state.set_recv_buffer_size((&socket).into(), buffer);
+            }
+            if state.send_buffer_size((&socket).into()).unwrap_or(0) < buffer {
+                let _ = state.set_send_buffer_size((&socket).into(), buffer);
+            }
+            gso = fold_gso(gso, state.max_gso_segments());
+            let waker = match &ready {
+                Some(ready) => {
+                    // Every socket starts queued, so that the first poll registers its
+                    // waker.
+                    ready.push_back(index);
+                    Waker::from(Arc::new(PortWaker {
+                        index,
+                        ready: ready.clone(),
+                    }))
+                }
+                None => Waker::noop().clone(),
+            };
+            ports.push(Port {
+                io: tokio::net::UdpSocket::from_std(socket)?,
+                state,
+                waker,
+            });
         }
         Ok(Self {
-            io: tokio::net::UdpSocket::from_std(socket)?,
-            state,
+            ports,
+            ready,
+            replies,
+            gso: AtomicUsize::new(gso),
+            hop: hop.map(|hop| (hop.shared().clone(), Mutex::new(hop))),
             mask,
             admission,
             counters,
         })
     }
 
+    /// The number of UDP sockets.
+    pub(crate) fn port_count(&self) -> usize {
+        self.ports.len()
+    }
+
+    /// The reply table of a server on several ports.
+    pub(crate) fn replies(&self) -> Option<&ReplyPorts> {
+        self.replies.as_ref()
+    }
+
+    /// The hopping state of a client with a port set.
+    #[cfg(test)]
+    pub(crate) fn hop(&self) -> Option<&Arc<HopShared>> {
+        self.hop.as_ref().map(|(shared, _)| shared)
+    }
+
     /// Unmasks and filters every datagram in one receive buffer, compacting the survivors
-    /// to the front so they stay aligned to `meta.stride`.
-    fn filter(&self, buf: &mut [u8], meta: &mut RecvMeta) {
+    /// to the front so they stay aligned to `meta.stride`. Returns whether any is left.
+    fn filter(&self, buf: &mut [u8], meta: &mut RecvMeta) -> bool {
         let total = meta.len.min(buf.len());
         let stride = if meta.stride == 0 { total } else { meta.stride };
         let (mut read, mut write) = (0, 0);
@@ -111,13 +472,54 @@ impl BudSocket {
             // quinn splits buffers by `stride`; zero would never make progress.
             meta.stride = write;
         }
+        write > 0
+    }
+
+    /// What every receive buffer goes through: `index` is the socket it was read from.
+    fn accept(&self, index: usize, buf: &mut [u8], meta: &mut RecvMeta) {
+        // A buffer holds datagrams of one source. For a client with a port set, every
+        // port of the server's set is the server: quinn knows it by one address.
+        let server_port = self.hop.as_ref().and_then(|(shared, _)| {
+            let port = shared.server_port(meta.addr)?;
+            meta.addr = shared.canonical();
+            Some((shared, port))
+        });
+        if !self.filter(buf, meta) {
+            return;
+        }
+        if let Some((shared, port)) = server_port {
+            shared.accepted_from(port);
+        }
+        if let Some(replies) = &self.replies {
+            replies.heard(meta.addr, index);
+        }
+    }
+
+    /// Reads from one socket; `Ok` is what quinn gets.
+    fn recv_from(
+        &self,
+        index: usize,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> io::Result<usize> {
+        let port = &self.ports[index];
+        let count = port.io.try_io(Interest::READABLE, || {
+            port.state.recv((&port.io).into(), bufs, meta)
+        })?;
+        for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
+            self.accept(index, buf, meta);
+        }
+        // Buffers emptied by the filter are reported with `len == 0`; quinn skips them
+        // and polls again.
+        Ok(count)
     }
 }
 
 impl fmt::Debug for BudSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BudSocket")
-            .field("local_addr", &self.io.local_addr().ok())
+            .field("local_addr", &self.ports[0].io.local_addr().ok())
+            .field("sockets", &self.ports.len())
             .finish_non_exhaustive()
     }
 }
@@ -151,17 +553,48 @@ impl AsyncUdpSocket for BudSocket {
             if masked_len == 0 {
                 return Ok(());
             }
+            // A client with a port set sends to the port of its choice, a server with
+            // several sockets from the one the client was last heard on.
+            let now = Instant::now();
+            let mut hop = match &self.hop {
+                Some((shared, hop)) if transmit.destination == shared.canonical() => {
+                    Some(hop.lock().unwrap())
+                }
+                _ => None,
+            };
+            let destination = match &mut hop {
+                Some(hop) => hop.destination(now, &mut random_below),
+                None => transmit.destination,
+            };
+            let index = match &self.replies {
+                Some(replies) => replies.get(transmit.destination).min(self.ports.len() - 1),
+                None => 0,
+            };
+            let port = &self.ports[index];
             let masked = Transmit {
-                destination: transmit.destination,
+                destination,
                 // No ECN marks on the wire: quinn would otherwise set ECT(0) on every packet.
                 ecn: None,
                 contents: &scratch[..masked_len],
                 segment_size: transmit.segment_size,
                 src_ip: transmit.src_ip,
             };
-            self.io.try_io(Interest::WRITABLE, || {
-                self.state.send((&self.io).into(), &masked)
-            })?;
+            let sent = port.io.try_io(Interest::WRITABLE, || {
+                port.state.send((&port.io).into(), &masked)
+            });
+            if self.ports.len() > 1 {
+                if sent.is_err() {
+                    BLOCKED.set(Some(index));
+                }
+                self.gso
+                    .fetch_min(port.state.max_gso_segments().max(1), Ordering::Relaxed);
+            }
+            sent?;
+            if let Some(hop) = &mut hop {
+                // After the send: quinn offers a refused transmit again, and it must
+                // count once.
+                hop.sent(now);
+            }
             self.counters.sent.fetch_add(segments, Ordering::Relaxed);
             Ok(())
         })
@@ -173,35 +606,68 @@ impl AsyncUdpSocket for BudSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        loop {
-            ready!(self.io.poll_recv_ready(cx))?;
-            if let Ok(count) = self.io.try_io(Interest::READABLE, || {
-                self.state.recv((&self.io).into(), bufs, meta)
-            }) {
-                for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
-                    self.filter(buf, meta);
+        let Some(ready_ports) = &self.ready else {
+            loop {
+                ready!(self.ports[0].io.poll_recv_ready(cx))?;
+                if let Ok(count) = self.recv_from(0, bufs, meta) {
+                    return Poll::Ready(Ok(count));
                 }
-                // Buffers emptied by the filter are reported with `len == 0`; quinn skips
-                // them and polls again.
+            }
+        };
+        // Several sockets: each reports its readiness through its own waker, which
+        // queues the socket and wakes the endpoint driver. The driver's waker is stored
+        // before the queue is looked at, so that a wake-up between "queue empty" and
+        // `Pending` is not lost.
+        {
+            let mut driver = ready_ports.driver.lock().unwrap();
+            if !driver
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(cx.waker()))
+            {
+                *driver = Some(cx.waker().clone());
+            }
+        }
+        while let Some(index) = ready_ports.pop() {
+            let port = &self.ports[index];
+            match port
+                .io
+                .poll_recv_ready(&mut Context::from_waker(&port.waker))
+            {
+                // The socket's waker is registered now; it queues the socket again.
+                Poll::Pending => continue,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+            // Either there is more to read or the readiness was stale and has to be
+            // asked for again: both need another visit. Staying with a socket until it
+            // is empty keeps what queued up on the port a client just left ahead of
+            // what it already sent to the next one.
+            ready_ports.stay(index);
+            if let Ok(count) = self.recv_from(index, bufs, meta) {
                 return Poll::Ready(Ok(count));
             }
         }
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.io.local_addr()
+        self.ports[0].io.local_addr()
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.state.max_gso_segments()
+        if self.ports.len() == 1 {
+            self.ports[0].state.max_gso_segments()
+        } else {
+            self.gso.load(Ordering::Relaxed)
+        }
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.state.gro_segments()
+        self.ports[0].state.gro_segments()
     }
 
     fn may_fragment(&self) -> bool {
-        self.state.may_fragment()
+        self.ports[0].state.may_fragment()
     }
 }
 
@@ -214,6 +680,9 @@ type WritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>
 /// makes it the place where a connection's Brutal pacer gets its timer: the controller
 /// leaves the time of its next packet behind (`crate::congestion::take_pacing_wake`),
 /// and the poller wakes the connection's driver at that time.
+///
+/// A socket set with several sockets has no single socket to wait for: the poller waits
+/// for the one that refused this thread's last datagram, if any.
 ///
 /// The timer lives and dies with the poller. quinn replaces the poller only in
 /// `Endpoint::rebind`, which this crate does not call; a rebind would lose an armed
@@ -252,10 +721,26 @@ impl UdpPoller for WritePoller {
             let _ = Pin::new(&mut tokio::task::coop::unconstrained(sleep.as_mut())).poll(cx);
         }
         let socket = &this.socket;
-        let future = this.pending.get_or_insert_with(|| {
-            let socket = socket.clone();
-            Box::pin(async move { socket.io.writable().await })
-        });
+        let future = match &mut this.pending {
+            Some(future) => future,
+            pending => {
+                // With several sockets nobody knows which one the next transmit will
+                // use. Wait only for one that refused a datagram on this thread just
+                // now; otherwise the send finds out.
+                let index = if socket.ports.len() == 1 {
+                    0
+                } else {
+                    match BLOCKED.take() {
+                        Some(index) => index,
+                        None => return Poll::Ready(Ok(())),
+                    }
+                };
+                let socket = socket.clone();
+                pending.insert(Box::pin(
+                    async move { socket.ports[index].io.writable().await },
+                ))
+            }
+        };
         let result = ready!(future.as_mut().poll(cx));
         this.pending = None;
         Poll::Ready(result)
