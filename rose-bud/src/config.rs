@@ -313,16 +313,28 @@ impl fmt::Debug for BudTransport {
 /// The encoding holds 62 bits. A larger value is written as the largest one: the only
 /// numbers of that size here are rates, where both mean "more than any path carries".
 pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) {
+    let (bytes, len) = varint(value);
+    out.extend_from_slice(&bytes[..len]);
+}
+
+/// A QUIC variable-length integer: its bytes and how many of them count.
+pub(crate) fn varint(value: u64) -> ([u8; 8], usize) {
     let value = value.min(MAX_VARINT);
-    if value < 1 << 6 {
-        out.push(value as u8);
+    let mut bytes = [0u8; 8];
+    let len = if value < 1 << 6 {
+        bytes[0] = value as u8;
+        1
     } else if value < 1 << 14 {
-        out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+        bytes[..2].copy_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+        2
     } else if value < 1 << 30 {
-        out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+        bytes[..4].copy_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+        4
     } else {
-        out.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
-    }
+        bytes = (value | 0xc000_0000_0000_0000).to_be_bytes();
+        8
+    };
+    (bytes, len)
 }
 
 /// The largest value a QUIC variable-length integer holds.

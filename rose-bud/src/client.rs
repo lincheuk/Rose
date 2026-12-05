@@ -352,10 +352,13 @@ impl Tunnel {
         !self.outcome.peer_finished.load(Ordering::Acquire)
     }
 
-    /// How many ports of the server the connection has sent to.
+    /// How many ports of the server the connection has sent to, at most: one more
+    /// than it changed port, and no more than there are.
     fn ports_used(&self) -> u32 {
         self.hop.as_ref().map_or(1, |hop| {
-            u32::try_from(hop.generation() + 1).unwrap_or(u32::MAX)
+            u32::try_from(hop.generation() + 1)
+                .unwrap_or(u32::MAX)
+                .min(hop.port_count())
         })
     }
 
@@ -521,7 +524,9 @@ impl Tunnel {
             let this = self.clone();
             tokio::spawn(async move {
                 let asked_now = |this: &Tunnel| asked(&this.connection.stats());
-                let mut acks = AckWatch::new(hop.generation(), hop.acked(), asked_now(&this));
+                // Counted from nothing, not from what the connection sent before this
+                // task first ran: the first flight is what has to be acknowledged.
+                let mut acks = AckWatch::new(hop.generation(), hop.acked(), 0);
                 let mut tick = tokio::time::interval(hop_tick(silence));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
@@ -561,7 +566,7 @@ impl Tunnel {
         let mut gate = LossGate::new();
         let stats = self.connection.stats();
         let mut previous = stats.path;
-        let mut watchdog = Watchdog::new(asked(&stats), stats.udp_rx.datagrams);
+        let mut watchdog = Watchdog::new(asked(&stats), heard(&stats));
         let second = Duration::from_secs(1);
         let mut period = dead_peer_timeout.map_or(second, |timeout| {
             (timeout / 4).clamp(Duration::from_millis(50), second)
@@ -586,7 +591,7 @@ impl Tunnel {
             let now = Instant::now();
             let stats = self.connection.stats();
             if let Some(timeout) = dead_peer_timeout
-                && watchdog.silent_for(asked(&stats), stats.udp_rx.datagrams, now) >= timeout
+                && watchdog.silent_for(asked(&stats), heard(&stats), now) >= timeout
             {
                 // The death notice task does the rest.
                 self.silent.store(true, Ordering::Release);
@@ -676,7 +681,21 @@ impl Tunnel {
 /// nothing ever answers that one: counted as "sent and unanswered", it would get an
 /// idle connection to a live server given up.
 fn asked(stats: &quinn::ConnectionStats) -> u64 {
-    let f = &stats.frame_tx;
+    eliciting(&stats.frame_tx)
+}
+
+/// How many frames the connection has received, acknowledgements included.
+///
+/// Frames come out of packets that decrypted and were new. The watchdog counts these
+/// and not datagrams: a datagram counts for quinn before any key was tried on it, and
+/// whoever can send with the server's address would keep a dead connection from being
+/// noticed with datagrams of anything.
+fn heard(stats: &quinn::ConnectionStats) -> u64 {
+    eliciting(&stats.frame_rx).wrapping_add(stats.frame_rx.acks)
+}
+
+/// The frames of `f` that have to be acknowledged.
+fn eliciting(f: &quinn::FrameStats) -> u64 {
     [
         f.ack_frequency,
         f.crypto,
@@ -850,13 +869,14 @@ impl ProbeWatch {
 ///
 /// A live peer acknowledges within a fraction of a second whatever the client sends
 /// that asks for an acknowledgement, keep-alives included. So when such frames keep
-/// going out and no datagram came in since the first of them, the time since that
-/// first one is time the peer was silent. Acknowledgements of the client's own do not
-/// count as sent: nothing answers them (see [`asked`]).
+/// going out and no frame came in since the first of them, the time since that first
+/// one is time the peer was silent. Acknowledgements of the client's own do not count
+/// as sent: nothing answers them (see [`asked`]). What counts as received is frames
+/// and not datagrams (see [`heard`]).
 struct Watchdog {
     /// Frames sent that ask for an acknowledgement.
     sent: u64,
-    /// Datagrams received.
+    /// Frames received.
     received: u64,
     /// When something was first sent that nothing was received after.
     unanswered_since: Option<Instant>,
@@ -872,7 +892,7 @@ impl Watchdog {
     }
 
     /// Takes the connection's counters (frames sent that ask for an acknowledgement,
-    /// datagrams received) and returns for how long the peer has left what was sent
+    /// frames received) and returns for how long the peer has left what was sent
     /// unanswered.
     fn silent_for(&mut self, sent: u64, received: u64, now: Instant) -> Duration {
         if received != self.received {
@@ -1436,7 +1456,7 @@ impl BudUdpSender {
             );
         }
         for datagram in datagrams {
-            let copy = tunnel.is_handshaking().then(|| datagram.clone());
+            let copy = tunnel.quic_handshaking().then(|| datagram.clone());
             match tunnel.connection.send_datagram(datagram) {
                 Ok(()) => {}
                 Err(quinn::SendDatagramError::ConnectionLost(_)) => {

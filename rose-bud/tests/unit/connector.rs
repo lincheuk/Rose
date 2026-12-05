@@ -99,6 +99,12 @@ fn every_packet_of_a_datagram_is_checked() {
         );
     }
 
+    // A 1-RTT packet without the fixed bit, alone and behind a good packet.
+    assert!(!admit(&a, &[0x00u8; 40]));
+    assert!(!admit(&a, &[0x3fu8; 40]));
+    assert!(!admit(&a, &joined(&[0x00u8; 40])));
+    assert!(!admit(&a, &joined(&[0])));
+
     // An Initial packet behind a Handshake packet once the handshake is over.
     a.outcome.peer_finished.store(true, Ordering::Release);
     assert!(admit(&a, &handshake));

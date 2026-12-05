@@ -12,7 +12,7 @@ use crate::packet::{self, BudCipher};
 use crate::ports::PortSet;
 use crate::session::{ResetKey, ServerCrypto, TokenKey, decode_payload, unix_now};
 use crate::socket::{Admission, BudSocket, REPLY_PORTS_CAPACITY, ReplyPorts, SocketCounters};
-use crate::wire::{LongHeader, LongType, first_flight_crypto};
+use crate::wire::{FIXED_BIT, LongHeader, LongType, first_flight_crypto};
 use crate::{Error, Result};
 use quinn::congestion::ControllerFactory;
 use quinn::{Endpoint, EndpointConfig, VarInt};
@@ -366,11 +366,14 @@ impl ServerShared {
 
 impl ServerShared {
     /// Whether a 1-RTT packet is addressed to a connection id this server issued:
-    /// byte 0, then the 8-byte connection id.
+    /// byte 0, then the 8-byte connection id. Byte 0 has the fixed bit of QUIC v1:
+    /// neither end announces that it may be cleared, and quinn drops a packet without
+    /// it.
     fn admit_short(&self, packet: &[u8]) -> bool {
-        packet
-            .get(1..1 + SERVER_CID_LEN)
-            .is_some_and(|cid| self.cid.is_issued(cid))
+        packet.first().is_some_and(|first| first & FIXED_BIT != 0)
+            && packet
+                .get(1..1 + SERVER_CID_LEN)
+                .is_some_and(|cid| self.cid.is_issued(cid))
     }
 
     /// The rules for a long-header packet other than the Initial packet of a first
@@ -403,21 +406,27 @@ impl ServerShared {
     /// flight is not: quinn creates connections from the first packet only. `flight`
     /// is the connection id of the first flight the datagram began with, if it began
     /// with one: its 0-RTT packets come in the same datagram, before the flight is on
-    /// record.
+    /// record, and nothing else does. A client has no other keys yet, and packets of
+    /// another connection have no place in the datagram of a first flight.
     fn admit_rest(&self, mut rest: &[u8], flight: Option<&[u8]>) -> bool {
         while let Some(first) = rest.first() {
             if first & 0x80 == 0 {
                 // A 1-RTT packet has no length: it is the rest of the datagram.
-                return self.admit_short(rest);
+                return flight.is_none() && self.admit_short(rest);
             }
             let Some(header) = LongHeader::parse(rest) else {
                 return false;
             };
-            let of_flight = header.ty == LongType::ZeroRtt
-                && flight == Some(header.dcid)
-                && header.version == BUD_VERSION
-                && header.scid.is_empty();
-            if !of_flight && !self.admit_long(&header) {
+            let admitted = match flight {
+                Some(dcid) => {
+                    header.ty == LongType::ZeroRtt
+                        && header.dcid == dcid
+                        && header.version == BUD_VERSION
+                        && header.scid.is_empty()
+                }
+                None => self.admit_long(&header),
+            };
+            if !admitted {
                 return false;
             }
             rest = &rest[header.packet_len..];
@@ -436,7 +445,11 @@ impl Admission for ServerShared {
                 };
                 match header.ty {
                     // quinn creates connections from Initial packets only; a closed
-                    // listener lets none through.
+                    // listener lets none through. That includes the ones for an id of
+                    // the server's: a connection that is still wanted loses nothing
+                    // but acknowledgements of a packet number space it is about to
+                    // drop, and one that is gone would have quinn take the packet for
+                    // a new attempt.
                     LongType::Initial if self.closed.load(Ordering::Acquire) => false,
                     // A new connection attempt: a client-chosen 16-byte connection id.
                     LongType::Initial

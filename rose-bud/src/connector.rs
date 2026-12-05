@@ -10,7 +10,7 @@ use crate::mask::{Mask, Shape};
 use crate::packet::BudCipher;
 use crate::session::{ClientCrypto, ClientOutcome, ResetKey};
 use crate::socket::{Admission, BudSocket, SocketCounters};
-use crate::wire::{LongHeader, LongType};
+use crate::wire::{FIXED_BIT, LongHeader, LongType};
 use crate::{Error, Result};
 use quinn::{AsyncTimer, AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
 use quinn_proto::{ConnectionId, RandomConnectionIdGenerator};
@@ -110,7 +110,9 @@ impl Admission for ClientAdmission {
             return false;
         }
         match shape {
-            Shape::Short => true,
+            // The fixed bit of QUIC v1: neither end announces that it may be cleared,
+            // and quinn drops a packet without it.
+            Shape::Short => datagram.first().is_some_and(|first| first & FIXED_BIT != 0),
             Shape::Long => {
                 // Every packet of the datagram, not the first one only: quinn hands
                 // the others to the connection as well, and a connection reacts to
@@ -120,7 +122,7 @@ impl Admission for ClientAdmission {
                 while let Some(first) = rest.first() {
                     if first & 0x80 == 0 {
                         // A 1-RTT packet is the rest of the datagram.
-                        break;
+                        return first & FIXED_BIT != 0;
                     }
                     let Some(header) = LongHeader::parse(rest) else {
                         return false;

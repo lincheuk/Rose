@@ -194,6 +194,11 @@ impl HopShared {
         }
     }
 
+    /// How many ports the set has.
+    pub(crate) fn port_count(&self) -> u32 {
+        self.ports.len()
+    }
+
     /// The number of changes of port so far.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)

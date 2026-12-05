@@ -8,7 +8,7 @@
 //! hand it datagrams and get datagrams back. The wire format is specified in
 //! `PROTOCOL.md`, sections 15 and 16.
 
-use crate::config::{get_varint, put_varint};
+use crate::config::{get_varint, put_varint, varint};
 use crate::quic::{MIN_INITIAL_DATAGRAM, QUIC_BLOCK_PORT, classify_quic_initial, is_long_header};
 use bytes::{BufMut, Bytes, BytesMut};
 use rose_core::Destination;
@@ -647,9 +647,23 @@ impl Mux {
             id
         };
 
+        let compact = id != 0 && acked;
+        if compact {
+            // Nearly every packet of a flow: a few bytes of header and no need to cut.
+            // The header is written straight into the datagram.
+            let (head, len) = varint(id << 2 | FORM_COMPACT);
+            if len + payload.len() <= max_datagram {
+                let mut datagram = BytesMut::with_capacity(len + payload.len());
+                datagram.put_slice(&head[..len]);
+                datagram.put_slice(payload);
+                out.push(datagram.freeze());
+                bump(&counters.tx_compact);
+                return Encoded::Sent;
+            }
+        }
+
         // Header of the unfragmented message.
         let mut head = Vec::with_capacity(32);
-        let compact = id != 0 && acked;
         if compact {
             put_varint(&mut head, id << 2 | FORM_COMPACT);
         } else {

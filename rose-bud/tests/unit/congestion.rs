@@ -176,11 +176,14 @@ fn heavy_loss_bounds_what_is_in_flight() {
     for _ in 0..990 {
         controller.acked(now, 1200, Duration::from_millis(250));
     }
+    // Nothing lost: the pacer is the limit.
+    assert_eq!(controller.sending_rate(), 12_500_000);
     controller.lost(now, 10 * 1200);
     // 1 % lost: 60 000 packets may be in flight, far more than two round trips hold.
     assert!((controller.loss() - 0.01).abs() < 1e-9);
     let pacing = 12_500_000.0 / 0.99;
     assert!(controller.window().abs_diff((pacing * 0.525) as u64 + 1200) <= 1);
+    assert_eq!(controller.sending_rate(), controller.pacing_rate());
     // Half of everything lost, as with a rate declared at twice what the path carries:
     // 1200 packets, where two round trips at the pacing rate are 8.2 MB.
     controller.lost(now, 980 * 1200);
@@ -188,6 +191,8 @@ fn heavy_loss_bounds_what_is_in_flight() {
     assert_eq!(controller.ack_rate(), MIN_ACK_RATE);
     assert_eq!(controller.pacing_rate(), 15_625_000);
     assert_eq!(controller.window(), 1200 * 1200 + 1200);
+    // Which is what leaves in a round trip, and the pacer cannot send more.
+    assert_eq!(controller.sending_rate(), (1200 * 1200 + 1200) * 4);
     // The floor stays: ten packets, whatever is lost.
     let (mut slow, _) = brutal(MIN_BRUTAL_RATE, now);
     slow.acked(now, 1200, Duration::from_millis(10));

@@ -628,6 +628,51 @@ fn a_full_reply_table_evicts_the_clients_heard_longest_ago() {
     assert_eq!(gone, [2, 3]);
 }
 
+/// Times are whole seconds: most of a busy table was heard in the same one. The
+/// entries that go are the older ones all the same, not whichever the table happens
+/// to list first among those of the cutoff second and before.
+#[test]
+fn eviction_takes_older_entries_before_those_of_the_same_second() {
+    let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
+    let replies = ReplyPorts::new(Duration::from_secs(3600), 32);
+    // One client heard long ago, 31 heard in the same second.
+    replies.heard_at(client(0), 1, 0);
+    for index in 1..32 {
+        replies.heard_at(client(index), 1, 100);
+    }
+    // Room for two is made: the old one goes, and one of the others.
+    replies.heard_at(client(32), 2, 100);
+    assert_eq!((replies.len(), replies.evicted()), (31, 2));
+    assert_eq!(replies.get(client(0)), 0);
+    assert_eq!(replies.get(client(32)), 2);
+    assert_eq!(
+        (1..32)
+            .filter(|index| replies.get(client(*index)) == 1)
+            .count(),
+        30
+    );
+
+    // Three old ones and room for two: two of the three, none of the others.
+    let replies = ReplyPorts::new(Duration::from_secs(3600), 32);
+    for index in 0..32 {
+        replies.heard_at(client(index), 1, if index < 3 { 7 } else { 100 });
+    }
+    replies.heard_at(client(32), 2, 100);
+    assert_eq!((replies.len(), replies.evicted()), (31, 2));
+    assert_eq!(
+        (0..3)
+            .filter(|index| replies.get(client(*index)) == 1)
+            .count(),
+        1
+    );
+    assert_eq!(
+        (3..32)
+            .filter(|index| replies.get(client(*index)) == 1)
+            .count(),
+        29
+    );
+}
+
 #[test]
 fn expired_reply_entries_make_room_before_anything_is_evicted() {
     let replies = ReplyPorts::new(Duration::from_secs(60), 4);

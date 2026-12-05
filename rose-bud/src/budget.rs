@@ -9,8 +9,9 @@
 //!
 //! That rate is one congestion window per round trip, except under Brutal: there the
 //! pacer is the limit, the window is more than twice what is in flight (and reads as
-//! one byte whenever the pacer holds sending back), so the pacing rate is asked for
-//! instead.
+//! one byte whenever the pacer holds sending back), so the controller is asked for
+//! the rate it sends at instead: its pacing rate, or less while heavy loss bounds its
+//! window.
 
 use crate::congestion::Brutal;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -48,10 +49,10 @@ pub(crate) fn rate_queue_limit(rate: f64, max_datagram: usize, capacity: usize) 
     (bytes as usize).clamp(floor, capacity.max(floor))
 }
 
-/// The rate the Brutal pacer of `connection` runs at, if the connection runs Brutal.
-fn brutal_pacing_rate(connection: &quinn::Connection) -> Option<u64> {
+/// The rate `connection` sends at under Brutal, if the connection runs Brutal.
+fn brutal_sending_rate(connection: &quinn::Connection) -> Option<u64> {
     let state = connection.congestion_state().into_any();
-    state.downcast_ref::<Brutal>().map(Brutal::pacing_rate)
+    state.downcast_ref::<Brutal>().map(Brutal::sending_rate)
 }
 
 /// Whether a connection was found to run Brutal: not looked at yet, yes, no.
@@ -108,7 +109,7 @@ impl DatagramBudget {
         let brutal = if self.kind.load(Ordering::Relaxed) == KIND_OTHER {
             None
         } else {
-            let rate = brutal_pacing_rate(connection);
+            let rate = brutal_sending_rate(connection);
             let kind = if rate.is_some() {
                 KIND_BRUTAL
             } else {

@@ -535,6 +535,14 @@ fn every_packet_of_a_datagram_is_checked() {
     ));
     assert!(!admit(&f, &joined(&handshake[..handshake.len() - 1])));
     assert!(!admit(&f, &joined(&[0])));
+    // A 1-RTT packet without the fixed bit, alone and behind a good packet.
+    let mut unfixed = short.clone();
+    unfixed[0] = 0x00;
+    assert!(
+        !f.shared
+            .admit(Shape::Short, &unfixed, REMOTE.parse().unwrap())
+    );
+    assert!(!admit(&f, &joined(&unfixed)));
     // The same holds behind a 1-RTT packet's long-header company in third place.
     assert!(!admit(
         &f,
@@ -559,13 +567,28 @@ fn a_first_flight_with_company() {
     let with = |tail: &[u8]| [flight.as_slice(), tail].concat();
     let issued = f.shared.cid.issue([1, 2, 3, 4]);
 
-    // A packet of the Retry type, 0-RTT for another connection, another version.
+    let mut short = vec![0x40];
+    short.extend_from_slice(&issued);
+    short.extend_from_slice(&[0u8; 40]);
+
+    // A packet of the Retry type, 0-RTT for another connection, another version, and
+    // what would pass on its own but belongs to another connection: packets for an
+    // id of the server's, with a long header or a short one, also behind the
+    // flight's own 0-RTT packet.
     for tail in [
         long_header(0xf0, BUD_VERSION, &dcid, &[], false),
         long_header(0xd0, BUD_VERSION, &[7u8; 16], &[], false),
         long_header(0xd0, 1, &dcid, &[], false),
         long_header(0xd0, BUD_VERSION, &dcid, &[1], false),
         vec![0u8; 20],
+        long_header(0xe0, BUD_VERSION, &issued, &[], false),
+        long_header(0xc0, BUD_VERSION, &issued, &[], false),
+        short.clone(),
+        [
+            long_header(0xd0, BUD_VERSION, &dcid, &[], false),
+            short.clone(),
+        ]
+        .concat(),
     ] {
         assert!(!admit(&f, &with(&tail)));
     }

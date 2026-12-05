@@ -6,6 +6,12 @@ use crate::config::get_varint;
 /// Largest connection id QUIC allows.
 const MAX_CID_LEN: usize = 20;
 
+/// The fixed bit of a packet's first byte. Neither end offers to do without it, so a
+/// packet that comes without it is one quinn would drop.
+pub(crate) const FIXED_BIT: u8 = 0x40;
+/// The bit that tells a long header from a short one.
+const LONG_HEADER: u8 = 0x80;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LongType {
     Initial,
@@ -34,9 +40,9 @@ impl<'a> LongHeader<'a> {
     /// well-formed long header or the packet does not fit in the datagram.
     pub(crate) fn parse(datagram: &'a [u8]) -> Option<Self> {
         let first = *datagram.first()?;
-        // The fixed bit as well: neither end offers to do without it, and quinn drops
-        // what comes without it only after the filter has made up its mind.
-        if first & 0xc0 != 0xc0 {
+        // The fixed bit as well: quinn drops what comes without it only after the filter
+        // has made up its mind.
+        if first & (LONG_HEADER | FIXED_BIT) != LONG_HEADER | FIXED_BIT {
             return None;
         }
         let ty = match (first >> 4) & 0x03 {

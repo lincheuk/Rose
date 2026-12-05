@@ -53,7 +53,7 @@ thread_local! {
     /// every refused send is followed by that question (the endpoint's own datagrams
     /// are not), so an entry can be left behind: a poller only takes the entry of its
     /// own socket set.
-    static BLOCKED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static BLOCKED: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
 }
 
 /// One bound UDP socket.
@@ -84,6 +84,14 @@ struct Ready {
 const SHORT_BATCH_EMPTIES: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 const READ_STREAK: u32 = 16;
+
+/// The number of the next socket set; see [`BudSocket::id`].
+static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
+
+/// After this many failed reads in a row a socket set is read again only after
+/// [`RECEIVE_ERROR_PAUSE`].
+const RECEIVE_ERROR_STREAK: u32 = 8;
+const RECEIVE_ERROR_PAUSE: Duration = Duration::from_millis(20);
 
 impl Ready {
     fn push_back(&self, index: usize) {
@@ -287,12 +295,16 @@ impl ReplyPorts {
                     .map(|entry| entry.seen.load(Ordering::Relaxed))
                     .collect();
                 let count = (seen.len() / EVICTION_SHARE).max(1);
-                let (_, cutoff, _) = seen.select_nth_unstable(count - 1);
+                let (older, cutoff, _) = seen.select_nth_unstable(count - 1);
                 let cutoff = *cutoff;
-                let mut left = count;
+                // Times are whole seconds, and many clients are heard in the same
+                // one: every entry older than the cutoff goes, and of those heard in
+                // the second of the cutoff only as many as are still missing.
+                let mut ties = count - older.iter().filter(|seen| **seen < cutoff).count();
                 map.retain(|_, entry| {
-                    let goes = left > 0 && entry.seen.load(Ordering::Relaxed) <= cutoff;
-                    left -= usize::from(goes);
+                    let seen = entry.seen.load(Ordering::Relaxed);
+                    let goes = seen < cutoff || (seen == cutoff && ties > 0);
+                    ties -= usize::from(goes && seen == cutoff);
                     !goes
                 });
                 self.evicted.fetch_add(count as u64, Ordering::Relaxed);
@@ -340,6 +352,9 @@ pub(crate) struct BudSocket {
     mask: Mask,
     admission: Arc<dyn Admission>,
     counters: Arc<SocketCounters>,
+    id: u64,
+    /// Reads that failed since the last one that did not.
+    receive_errors: AtomicU32,
 }
 
 /// Size requested for the kernel's send and receive buffers of a UDP socket.
@@ -457,12 +472,14 @@ impl BudSocket {
             mask,
             admission,
             counters,
+            id: NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed),
+            receive_errors: AtomicU32::new(0),
         })
     }
 
-    /// What tells this socket set from every other one that exists at the same time.
-    fn id(&self) -> usize {
-        std::ptr::from_ref(self) as usize
+    /// What tells this socket set from every other one of the process.
+    fn id(&self) -> u64 {
+        self.id
     }
 
     /// The number of UDP sockets.
@@ -578,11 +595,28 @@ impl BudSocket {
     /// over with the next read. The read is not repeated at once either, as quinn's
     /// own socket does it: should the error stay, that loop would never leave this
     /// call and take the thread with it. The driver is asked to come back instead,
-    /// after everything else that waits for the thread.
+    /// after everything else that waits for the thread; and after a pause once reads
+    /// keep failing, so that an error that does stay does not keep a processor busy
+    /// with nothing.
     fn receive_failed(&self, cx: &mut Context) -> Poll<io::Result<usize>> {
         self.counters.receive_errors.fetch_add(1, Ordering::Relaxed);
-        cx.waker().wake_by_ref();
+        if self.receive_errors.fetch_add(1, Ordering::Relaxed) < RECEIVE_ERROR_STREAK {
+            cx.waker().wake_by_ref();
+        } else {
+            let waker = cx.waker().clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(RECEIVE_ERROR_PAUSE).await;
+                waker.wake();
+            });
+        }
         Poll::Pending
+    }
+
+    /// A read came back with datagrams.
+    fn received(&self) {
+        if self.receive_errors.load(Ordering::Relaxed) != 0 {
+            self.receive_errors.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -626,15 +660,14 @@ impl AsyncUdpSocket for BudSocket {
             }
             // A client with a port set sends to the port of its choice, a server with
             // several sockets from the one the client was last heard on.
-            let now = Instant::now();
             let mut hop = match &self.hop {
                 Some((shared, hop)) if transmit.destination == shared.canonical() => {
-                    Some(hop.lock().unwrap())
+                    Some((hop.lock().unwrap(), Instant::now()))
                 }
                 _ => None,
             };
             let destination = match &mut hop {
-                Some(hop) => hop.destination(now, &mut random_below),
+                Some((hop, now)) => hop.destination(*now, &mut random_below),
                 None => transmit.destination,
             };
             let index = match &self.replies {
@@ -660,14 +693,18 @@ impl AsyncUdpSocket for BudSocket {
                 {
                     BLOCKED.set(Some((self.id(), index)));
                 }
-                self.gso
-                    .fetch_min(port.state.max_gso_segments().max(1), Ordering::Relaxed);
+                // The limit of a socket only ever goes down, after a send that the
+                // kernel refused, so there is next to never anything to write.
+                let segments = port.state.max_gso_segments().max(1);
+                if segments < self.gso.load(Ordering::Relaxed) {
+                    self.gso.fetch_min(segments, Ordering::Relaxed);
+                }
             }
             sent?;
-            if let Some(hop) = &mut hop {
+            if let Some((hop, now)) = &mut hop {
                 // After the send: quinn offers a refused transmit again, and it must
                 // count once.
-                hop.sent(now);
+                hop.sent(*now);
             }
             self.counters.sent.fetch_add(segments, Ordering::Relaxed);
             Ok(())
@@ -684,7 +721,10 @@ impl AsyncUdpSocket for BudSocket {
             loop {
                 ready!(self.ports[0].io.poll_recv_ready(cx))?;
                 match self.recv_from(0, bufs, meta) {
-                    Ok(count) => return Poll::Ready(Ok(count)),
+                    Ok(count) => {
+                        self.received();
+                        return Poll::Ready(Ok(count));
+                    }
                     // The readiness was stale and is cleared now: ask again.
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(_) => return self.receive_failed(cx),
@@ -718,12 +758,21 @@ impl AsyncUdpSocket for BudSocket {
             // Either there is more to read or the readiness was stale and has to be
             // asked for again: both need another visit. Staying with a socket until it
             // is empty keeps what queued up on the port a client just left ahead of
-            // what it already sent to the next one.
-            ready_ports.stay(index);
+            // what it already sent to the next one. A socket that gave nothing, or
+            // an error, waits behind the others for its visit.
             match self.recv_from(index, bufs, meta) {
-                Ok(count) => return Poll::Ready(Ok(count)),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(_) => return self.receive_failed(cx),
+                Ok(count) => {
+                    self.received();
+                    ready_ports.stay(index);
+                    return Poll::Ready(Ok(count));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    ready_ports.push_back(index);
+                }
+                Err(_) => {
+                    ready_ports.push_back(index);
+                    return self.receive_failed(cx);
+                }
             }
         }
         Poll::Pending

@@ -303,10 +303,13 @@ where `len16` is a 16-bit length and `i` a single byte.
   QUIC's idle timeout does not tell it: the timer is restarted by what the client
   itself sends, keep-alives included. A client SHOULD give a connection up when it
   keeps sending and receives nothing at all. This implementation does so after 15
-  seconds (`dead_peer_timeout`), measured from the first datagram that nothing was
-  received after, and opens a new connection for the next request. A server that is
-  shut down in an orderly way closes its connections with CONNECTION_CLOSE, which a
-  client acts on at once. What a client sees of a server that went away:
+  seconds (`dead_peer_timeout`), measured from the first frame it sent that has to be
+  acknowledged and that no frame was received after, and opens a new connection for
+  the next request. Received frames are counted, not datagrams: a frame comes out of
+  a packet that decrypted, while datagrams that pass section 8.2 can be made up by
+  whoever can send with the server's address. A server that is shut down in an
+  orderly way closes its connections with CONNECTION_CLOSE, which a client acts on
+  at once. What a client sees of a server that went away:
 
   | The server | A client with traffic | An idle client |
   |---|---|---|
@@ -423,7 +426,8 @@ reply of any kind is sent, and nothing is logged to the peer. Only datagrams tha
 are processed as QUIC. Bytes behind the last packet that are not a packet fail the
 rules like any other packet.
 
-1. **Short header.** The 8 bytes after the first byte MUST be a connection id the
+1. **Short header.** The second bit of the first byte MUST be set (the fixed bit of
+   QUIC version 1), and the 8 bytes after the first byte MUST be a connection id the
    server recognises as its own.
 2. **Long header.** The header MUST parse, with the second bit of its first byte set
    (the fixed bit of QUIC version 1); the version MUST be `0x42756401`; the source
@@ -472,9 +476,11 @@ know `S_pub`.
 
 The remaining part of the datagram (normally a 0-RTT packet) is checked before step 1,
 so that a flight is only recorded when the whole datagram reaches QUIC: every packet
-in it MUST pass section 8, where a 0-RTT packet with the destination connection id of
-this flight, version `0x42756401` and no source connection id passes although the
-flight is not on record yet.
+in it MUST be a 0-RTT packet with the destination connection id of this flight,
+version `0x42756401` and no source connection id. Such a packet passes although the
+flight is not on record yet, and nothing else does: a client has no other keys when it
+sends its first flight, and a packet of another connection has no place in the
+datagram.
 
 ### 8.2 What a client accepts
 
@@ -484,10 +490,10 @@ whose source port is not the server's port or, for a client with a port set (sec
 or behind other packets, a long-header packet that does not parse or lacks the fixed
 bit, whose version is not `0x42756401`, whose type is neither Initial nor Handshake (a
 server sends no 0-RTT packets and, in this version, no Retry), or whose destination
-connection id is not empty. A short-header packet ends the check: it is the rest of
-the datagram. The check covers all packets because a Version Negotiation packet
-(version 0) behind a harmless one would otherwise end a handshake that has not
-authenticated anything yet.
+connection id is not empty. A short-header packet MUST have the fixed bit set, and it
+ends the check: it is the rest of the datagram. The check covers all packets because
+a Version Negotiation packet (version 0) behind a harmless one would otherwise end a
+handshake that has not authenticated anything yet.
 
 A client is as silent as a server towards anything that is not its connection:
 
@@ -651,12 +657,16 @@ than the amplification limit of section 8 allows.
   currently uses, counts as an answer from that port, so somebody who blocks a port
   and can also send with the server's address can keep a client on it for as long as
   the acknowledgement rule does not apply (a client that sends nothing that must be
-  acknowledged). The acknowledgement rule itself rests on authenticated packets and
-  cannot be fooled this way. Binding the note of the reply port, and the datagram
-  rule, to packets that decrypted and were new is not part of this version. A client behind an address mapping that only admits ports it sent to
-  then hears nothing until it sends again: its next acknowledgement, the probe of
-  section 15.2 after a second or so, or its keep-alive. Each such move also makes
-  the server send a few packets past its congestion window, at most every 250 ms.
+  acknowledged). A recording is not even needed: a client checks no key before a
+  datagram reaches QUIC, so of made-up datagrams with that source address and port
+  about one in four counts (those that unmask to a short header with the fixed bit).
+  The acknowledgement rule itself rests on authenticated packets and cannot be fooled
+  this way. Binding the note of the reply port, and the datagram rule, to packets
+  that decrypted and were new is not part of this version. A client behind an address
+  mapping that only admits ports it sent to then hears nothing until it sends again:
+  its next acknowledgement, the probe of section 15.2 after a second or so, or its
+  keep-alive. Each such move also makes the server send a few packets past its
+  congestion window, at most every 250 ms.
 * **Port sets: what an observer can do.** A change of port is visible: the same client
   address continues an established exchange with a new port of the same server without
   a handshake-sized datagram, and all ports a client uses are linked by its unchanged
@@ -869,7 +879,7 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   `a_proxy_client_with_a_dead_tunnel_is_silent` in `tests/silence.rs` hold it to that.
 * The library restarts its idle timer whenever it sends an ack-eliciting packet, so a
   client that keeps sending never sees an idle timeout. The client's watchdog
-  (section 5.6) counts datagrams sent and received instead.
+  (section 5.6) counts frames sent and received instead.
 * The space the library reports for outgoing datagrams
   (`datagram_send_buffer_space`) is never the configured size, because the library
   counts its own bookkeeping against it. The bound of section 15.6 takes the size of

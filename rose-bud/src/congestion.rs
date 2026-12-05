@@ -399,6 +399,19 @@ impl Brutal {
         self.pacing() as u64
     }
 
+    /// The rate packets leave at, in bytes per second: the pacing rate, or what a
+    /// round trip takes of the window while heavy loss keeps the window below what
+    /// the pacer would send (see [`Brutal::loss`]).
+    pub fn sending_rate(&self) -> u64 {
+        let pacing = self.pacing();
+        match self.smoothed_rtt {
+            Some(rtt) if !rtt.is_zero() => {
+                pacing.min(self.open_window() as f64 / rtt.as_secs_f64()) as u64
+            }
+            _ => pacing as u64,
+        }
+    }
+
     /// Whether this controller paces. `false` after it fell back to limiting the rate
     /// by its window; see the module documentation.
     pub fn is_paced(&self) -> bool {
