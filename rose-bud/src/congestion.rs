@@ -718,7 +718,8 @@ pub(crate) struct PathKick {
     /// Wakes whoever follows the peer's address (a server on several ports).
     path: tokio::sync::Notify,
     /// The handshake of the connection completed: its peer answers at the address
-    /// of its first flight.
+    /// of its first flight, the only one the listener's filter takes a flight and
+    /// its 0-RTT packets from until then.
     confirmed: AtomicBool,
     started: OnceLock<Instant>,
 }

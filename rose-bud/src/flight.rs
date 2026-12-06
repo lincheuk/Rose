@@ -87,6 +87,17 @@ struct Entry {
     verified: Option<Box<Verified>>,
 }
 
+impl Entry {
+    /// Whether the handshake of this flight is still in progress and `remote` is the
+    /// address the flight was verified from. Address and port only, as the reply
+    /// table compares them.
+    fn begun_by(&self, remote: SocketAddr) -> bool {
+        self.state != FlightState::Finished
+            && self.flight.remote.ip() == remote.ip()
+            && self.flight.remote.port() == remote.port()
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     by_ephemeral: HashMap<[u8; 32], Entry>,
@@ -120,9 +131,10 @@ pub(crate) struct ReplayCache {
 pub(crate) enum Seen {
     /// Never seen: continue with full verification.
     New,
-    /// QUIC's own retransmission of a flight whose handshake is still running.
+    /// QUIC's own retransmission of a flight whose handshake is still running, from
+    /// the address the flight was verified from.
     Retransmission,
-    /// A replay (different connection id, or the handshake is over).
+    /// A replay (different connection id, another address, or the handshake is over).
     Replay,
 }
 
@@ -138,14 +150,18 @@ impl ReplayCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Classifies a first-flight datagram by its ephemeral key and connection id.
-    pub(crate) fn check(&self, ephemeral: &[u8; 32], dcid: &[u8; INITIAL_DCID_LEN]) -> Seen {
+    /// Classifies a first-flight datagram by its ephemeral key, its connection id and
+    /// the address it came from.
+    pub(crate) fn check(
+        &self,
+        ephemeral: &[u8; 32],
+        dcid: &[u8; INITIAL_DCID_LEN],
+        remote: SocketAddr,
+    ) -> Seen {
         let inner = self.lock();
         match inner.by_ephemeral.get(ephemeral) {
             None => Seen::New,
-            Some(entry) if entry.dcid == *dcid && entry.state != FlightState::Finished => {
-                Seen::Retransmission
-            }
+            Some(entry) if entry.dcid == *dcid && entry.begun_by(remote) => Seen::Retransmission,
             Some(_) => Seen::Replay,
         }
     }
@@ -182,30 +198,17 @@ impl ReplayCache {
         true
     }
 
-    /// Whether 0-RTT packets addressed to `dcid` belong to a handshake still in progress.
-    pub(crate) fn dcid_live(&self, dcid: &[u8; INITIAL_DCID_LEN]) -> bool {
-        let inner = self.lock();
-        inner
-            .by_dcid
-            .get(dcid)
-            .and_then(|ephemeral| inner.by_ephemeral.get(ephemeral))
-            .is_some_and(|entry| entry.state != FlightState::Finished)
-    }
-
     /// Whether a first flight under `dcid` was verified from `remote` and its
-    /// handshake is still in progress.
+    /// handshake is still in progress. Until it is over, that address is the only one
+    /// from which anything is taken for the flight: its retransmissions, its 0-RTT
+    /// packets, and the first flight a reply table takes for a client.
     pub(crate) fn begun_by(&self, dcid: &[u8; INITIAL_DCID_LEN], remote: SocketAddr) -> bool {
         let inner = self.lock();
         inner
             .by_dcid
             .get(dcid)
             .and_then(|ephemeral| inner.by_ephemeral.get(ephemeral))
-            .is_some_and(|entry| {
-                // Address and port only, as the reply table compares them.
-                entry.state != FlightState::Finished
-                    && entry.flight.remote.ip() == remote.ip()
-                    && entry.flight.remote.port() == remote.port()
-            })
+            .is_some_and(|entry| entry.begun_by(remote))
     }
 
     /// Called by the accept loop: moves the entry for `dcid` from pending to active and

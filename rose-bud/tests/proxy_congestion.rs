@@ -7,6 +7,14 @@
 //! not depend on the machine, so the upper bounds are exact; the lower bounds leave
 //! three percent for a machine that is late with its timers.
 //!
+//! That is not enough for a machine that does not run the process at all for a while
+//! (one core that something else wants as well, a virtual machine that is not run):
+//! a pacer does not make up for time beyond what its bucket holds. A watch sees such
+//! pauses by its own wake-ups and takes them, less what a bucket makes up for, out
+//! of the time a lower bound is asked of ([`Wire::share`]). The bounds themselves are
+//! what they would be on a machine that never pauses, and on such a machine nothing
+//! is taken out.
+//!
 //! A lower bound does need a machine that can send at the rate at all. The rates are
 //! therefore a fraction of what one core carries in an unoptimised build, and the tests
 //! that carry a load take turns ([`quiet`]) instead of running next to each other.
@@ -273,6 +281,18 @@ fn burst(rate: f64) -> f64 {
     (rate * 0.004).max((10 * PACKET) as f64)
 }
 
+/// A watch sleeps this long at a time, to see how late it is woken.
+const TICK: Duration = Duration::from_millis(5);
+
+/// A task that is woken this much later than it asked for was not kept by the
+/// coarseness of the timer, a millisecond or two, but by a machine that ran
+/// something else: another process on the only core, or nothing of this machine
+/// at all (a virtual one).
+const PAUSE: Duration = Duration::from_millis(10);
+
+/// The share of its target a sender with data waiting is to hold.
+const HOLDS: f64 = 0.97;
+
 /// What a connection put on the wire in a stretch of time.
 struct Wire {
     /// Bytes of UDP payload.
@@ -282,6 +302,11 @@ struct Wire {
     seconds: f64,
     /// Packets the connection declared lost so far, since it began.
     lost: u64,
+    /// The times, in seconds, for which the machine did not run this process although
+    /// it had work, at most: what the watch itself was woken late by, each time that
+    /// was [`PAUSE`] or more, and a [`TICK`] on top for the part of the pause before
+    /// the wake-up was due.
+    pauses: Vec<f64>,
 }
 
 impl Wire {
@@ -289,13 +314,58 @@ impl Wire {
     async fn watch(connection: &quinn::Connection, time: Duration) -> Self {
         let start = Instant::now();
         let before = connection.stats().udp_tx.bytes;
-        tokio::time::sleep(time).await;
+        let mut pauses = Vec::new();
+        loop {
+            let nap = time.saturating_sub(start.elapsed()).min(TICK);
+            if nap.is_zero() {
+                break;
+            }
+            let asked = Instant::now();
+            tokio::time::sleep(nap).await;
+            let late = asked.elapsed().saturating_sub(nap);
+            if late >= PAUSE {
+                pauses.push((late + TICK).as_secs_f64());
+            }
+        }
         let after = connection.stats();
         Self {
             bytes: after.udp_tx.bytes - before,
             seconds: start.elapsed().as_secs_f64(),
             lost: after.path.lost_packets,
+            pauses,
         }
+    }
+
+    /// The time, in seconds, a pacer at `rate` had for sending: the time watched
+    /// without what the machine took from the process. A pacer makes up for a pause
+    /// with what its bucket holds and for no more, so that much of every pause is
+    /// left in.
+    fn given(&self, rate: f64) -> f64 {
+        let bucket = burst(rate) / rate;
+        let taken: f64 = self
+            .pauses
+            .iter()
+            .map(|pause| (pause - bucket).max(0.0))
+            .sum();
+        self.seconds - taken
+    }
+
+    /// What the connection sent of what `target` bytes per second come to in the
+    /// time it had for sending. This is what a lower bound is asked of: a sender
+    /// cannot hold a rate while its machine does not run it, and what it sends less
+    /// then is the machine's doing. An upper bound is asked of the time itself.
+    fn share(&self, target: u64) -> f64 {
+        self.bytes as f64 / (target as f64 * self.given(target as f64))
+    }
+
+    /// The pauses of the machine in milliseconds, for the eye.
+    fn paused(&self) -> String {
+        let pauses: Vec<_> = self
+            .pauses
+            .iter()
+            .map(|pause| (pause * 1000.0).round())
+            .collect();
+        format!("{pauses:?}")
     }
 
     /// Bytes per second.
@@ -317,22 +387,24 @@ impl Wire {
     }
 
     /// Checks that a sender with data waiting held `target`: not a byte more than the
-    /// pacer allows, and at least 97 % of it.
+    /// pacer allows, and at least 97 % of it in the time it had ([`Wire::share`]).
     ///
     /// The pacer sends at the target over the acknowledged fraction. On a path that
     /// loses nothing that is the target; should the connection have declared a packet
     /// lost all the same (a receiver that was not scheduled for long enough to
     /// overflow a socket buffer), the bound is that of the lowest fraction, 0.8.
     fn assert_holds(&self, what: &str, target: u64) {
-        let ratio = self.rate() / target as f64;
+        let ratio = self.share(target);
         println!(
-            "{what}: target {target} B/s, on the wire {:.0} B/s ({ratio:.4}), {} lost",
+            "{what}: target {target} B/s, on the wire {:.0} B/s, {ratio:.4} of the target \
+             in the time it had (pauses of the machine in ms: {}), {} lost",
             self.rate(),
+            self.paused(),
             self.lost
         );
         let ceiling = if self.lost == 0 { 1.0 } else { 1.25 };
         self.assert_at_most(what, target as f64 * ceiling);
-        assert!(ratio >= 0.97, "{what}: {ratio:.4} of the target");
+        assert!(ratio >= HOLDS, "{what}: {ratio:.4} of the target");
     }
 }
 
@@ -997,11 +1069,13 @@ async fn brutal_compensates_loss_by_the_ack_rate() {
     // The fraction is taken over the last five seconds.
     tokio::time::sleep(Duration::from_secs(6)).await;
     let wire = Wire::watch(&connection, Duration::from_secs(3)).await;
-    let ratio = wire.rate() / TARGET as f64;
+    let ratio = wire.share(TARGET);
     let line = relay.down();
     println!(
-        "brutal at 2 % loss: on the wire {:.0} B/s ({ratio:.4} of the target), {line:?}",
-        wire.rate()
+        "brutal at 2 % loss: on the wire {:.0} B/s, {ratio:.4} of the target in the time \
+         it had (pauses of the machine in ms: {}), {line:?}",
+        wire.rate(),
+        wire.paused()
     );
     // 1 / 0.98 is 1.0204.
     assert!((0.99..=1.04).contains(&ratio), "{ratio:.4} of the target");
@@ -1182,14 +1256,15 @@ async fn paced_download_keeps_its_rate_next_to_a_slow_paced_upload() {
         let time = Duration::from_secs(3);
         let (down, sent_up) =
             tokio::join!(Wire::watch(&downward, time), Wire::watch(&upward, time));
-        let ratio = down.rate() / DOWN as f64;
+        let ratio = down.share(DOWN);
         println!(
-            "download at {DOWN} B/s next to an upload at {up} B/s: {:.0} B/s ({ratio:.4}), \
-             {} lost; the upload {:.0} B/s ({:.4}), {} lost",
+            "download at {DOWN} B/s next to an upload at {up} B/s: {:.0} B/s, {ratio:.4} of \
+             the target in the time it had (pauses of the machine in ms: {}), {} lost; the \
+             upload {:.0} B/s, {} lost",
             down.rate(),
+            down.paused(),
             down.lost,
             sent_up.rate(),
-            sent_up.rate() / up as f64,
             sent_up.lost
         );
         let ceiling = if down.lost == 0 { 1.0 } else { 1.25 };
@@ -1347,6 +1422,10 @@ async fn udp_is_not_starved_under_a_brutal_download() {
 /// asks quinn for a copy of the controller every 50 ms and drops it; that, and
 /// whatever else a connection does while its client stays where it is, must not
 /// count as either. (It did once: twenty looks per second and connection.)
+///
+/// Nothing here shows that the budget asked at all. That was checked by hand, and is
+/// to be checked again when the way of relayed datagrams to the budget changes: with
+/// `copied: false` in `Witnessed::clone_box` the count grows (55 against 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_stays_where_it_is_costs_no_looks_at_its_address() {
     let _quiet = quiet().await;
@@ -1367,12 +1446,29 @@ async fn a_client_that_stays_where_it_is_costs_no_looks_at_its_address() {
                 .expect("send_to");
         }
     };
-    // The handshake and the first datagrams in both directions are behind it.
+    // The handshake and the first datagrams in both directions are behind it, and
+    // so are the looks every connection begins with (the first one of whoever
+    // follows it, the first path, the end of the handshake), once the count is
+    // there and rests for half a second: a look that came late would be taken for
+    // one of those this test is about.
     exchange([0; 100]).await;
     within("echo", receiver.recv_from()).await.expect("echo");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let before = server.listener.stats().address_looks;
-    assert!(before <= 4, "{before} looks for one handshake");
+    let mut before = 0;
+    within("the looks a connection begins with", async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let looks = server.listener.stats().address_looks;
+            if looks >= 1 && looks == before {
+                break;
+            }
+            before = looks;
+        }
+    })
+    .await;
+    assert!(
+        (1..=4).contains(&before),
+        "{before} looks for one handshake"
+    );
 
     // Three seconds of both loads and relayed UDP. The budget only asks when a
     // datagram finds another one waiting, hence several at once: their answers

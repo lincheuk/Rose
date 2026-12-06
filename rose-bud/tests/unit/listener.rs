@@ -103,6 +103,18 @@ fn first_flight(f: &Fixture, dcid: &[u8; 16], message: &[u8]) -> Vec<u8> {
     datagram(f, dcid, 0, crypto_frame(0, message))
 }
 
+/// A 0-RTT packet for the connection id of a first flight, as far as the filter
+/// reads it: the header and a length.
+fn early_packet(dcid: &[u8; 16]) -> Vec<u8> {
+    let mut packet = vec![0xd0];
+    packet.extend_from_slice(&BUD_VERSION.to_be_bytes());
+    packet.push(16);
+    packet.extend_from_slice(dcid);
+    packet.extend_from_slice(&[0, 0x40, 60]);
+    packet.extend_from_slice(&[0u8; 60]);
+    packet
+}
+
 fn admit(f: &Fixture, datagram: &[u8]) -> bool {
     f.shared
         .admit(Shape::Long, datagram, REMOTE.parse().unwrap())
@@ -140,12 +152,7 @@ fn a_valid_first_flight_is_admitted_once() {
     assert!(f.shared.cache.begin_accept(&dcid).is_none());
 
     // 0-RTT packets for this connection id are let through while the handshake runs.
-    let mut zero_rtt = vec![0xd0];
-    zero_rtt.extend_from_slice(&BUD_VERSION.to_be_bytes());
-    zero_rtt.push(16);
-    zero_rtt.extend_from_slice(&dcid);
-    zero_rtt.extend_from_slice(&[0, 0x40, 60]);
-    zero_rtt.extend_from_slice(&[0u8; 60]);
+    let zero_rtt = early_packet(&dcid);
     assert!(admit(&f, &zero_rtt));
 
     // Once the handshake is over, both are replays.
@@ -171,13 +178,72 @@ fn a_verified_first_flight_begins_a_connection_from_its_address_only() {
     assert!(!f.shared.begins(Shape::Long, &flight, remote));
     assert!(admit(&f, &flight));
     assert!(f.shared.begins(Shape::Long, &flight, remote));
-    // The recorded datagram from elsewhere is let through, and is not a first flight.
-    assert!(f.shared.admit(Shape::Long, &flight, other));
+    // The recorded datagram from elsewhere is not let through, and is no first flight.
+    assert!(!f.shared.admit(Shape::Long, &flight, other));
     assert!(!f.shared.begins(Shape::Long, &flight, other));
+    assert_eq!(count(&f.shared.counters.replayed), 1);
     // Neither is an Initial packet for another connection id, or a short packet.
     let unknown = first_flight(&f, &crypto::random_array(), &message);
     assert!(!f.shared.begins(Shape::Long, &unknown, remote));
     assert!(!f.shared.begins(Shape::Short, &flight, remote));
+}
+
+/// Until its handshake is over, a first flight is heard at the address it was
+/// verified from and nowhere else: quinn would let a 0-RTT packet move the
+/// connection, and would begin it at the address of a flight sent again if it had
+/// dropped the first one.
+#[test]
+fn nothing_of_a_first_flight_is_taken_from_another_address() {
+    let f = fixture();
+    let remote: SocketAddr = REMOTE.parse().unwrap();
+    let other: SocketAddr = "203.0.113.77:9".parse().unwrap();
+    let same_host: SocketAddr = "192.0.2.7:4434".parse().unwrap();
+    let dcid = crypto::random_array();
+    let message = message1(&f, &f.user, unix_now(), 1, &payload(b"hello"));
+    let flight = first_flight(&f, &dcid, &message);
+    let again = datagram(&f, &dcid, 1, crypto_frame(0, &message));
+    let early = early_packet(&dcid);
+    let admits = |datagram: &[u8], remote| f.shared.admit(Shape::Long, datagram, remote);
+
+    // A first flight with its 0-RTT packet behind it, in one datagram.
+    let mut both = flight.clone();
+    both.extend_from_slice(&early);
+    assert!(admits(&both, remote));
+    assert_eq!(count(&f.shared.counters.accepted), 1);
+
+    for elsewhere in [other, same_host] {
+        // The 0-RTT packet alone, the flight sent again, and the two together.
+        assert!(!admits(&early, elsewhere));
+        assert!(!admits(&again, elsewhere));
+        let mut both = again.clone();
+        both.extend_from_slice(&early);
+        assert!(!admits(&both, elsewhere));
+        // Two 0-RTT packets in one datagram: the second is judged like the first.
+        let mut two = early.clone();
+        two.extend_from_slice(&early);
+        assert!(!admits(&two, elsewhere));
+    }
+    // A flight from elsewhere counts as a replay; a 0-RTT packet counts nowhere.
+    assert_eq!(count(&f.shared.counters.replayed), 4);
+
+    // From the address of the flight all of them pass, as often as they come.
+    let mut both = again.clone();
+    both.extend_from_slice(&early);
+    let mut two = early.clone();
+    two.extend_from_slice(&early);
+    for datagram in [&early, &again, &both, &two] {
+        assert!(admits(datagram, remote));
+    }
+    assert_eq!(count(&f.shared.counters.accepted), 1);
+    assert_eq!(f.shared.cache.len(), 1);
+
+    // After the handshake nothing of the flight passes from anywhere.
+    let (ephemeral, _) = f.shared.cache.begin_accept(&dcid).unwrap();
+    f.shared.cache.finish(&ephemeral);
+    for datagram in [&early, &again, &both, &two] {
+        assert!(!admits(datagram, remote));
+        assert!(!admits(datagram, other));
+    }
 }
 
 /// The reply table knows a connection at the address that lasted and at the one

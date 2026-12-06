@@ -438,7 +438,8 @@ rules like any other packet.
    * *Initial or Handshake with another destination connection id*: the token (for
      Initial) MUST be empty and the destination id MUST be one the server issued.
    * *0-RTT*: the destination connection id MUST be the 16-byte id of a verified first
-     flight whose handshake is still in progress.
+     flight whose handshake is still in progress, and the datagram MUST come from the
+     address and port that flight was verified from.
    * *Retry*: dropped.
 
 Further requirements on the server:
@@ -463,8 +464,9 @@ In order; any failure drops the datagram:
 3. `ts` is within the window (section 4.5).
 4. Replay check (section 9), by `e_c`:
    * unknown: continue with step 5;
-   * known with the same destination connection id, handshake still in progress: this
-     is QUIC retransmitting the flight; pass it on without further checks;
+   * known with the same destination connection id, handshake still in progress, from
+     the address and port the flight was verified from: this is QUIC retransmitting
+     the flight; pass it on without further checks;
    * otherwise: drop.
 5. `DH(S_priv, e_c)`, open `hint`, find the user, open `sealed1`.
 6. `flags` names a known AEAD; the transport parameters parse and satisfy section 4.2;
@@ -481,6 +483,15 @@ version `0x42756401` and no source connection id. Such a packet passes although 
 flight is not on record yet, and nothing else does: a client has no other keys when it
 sends its first flight, and a packet of another connection has no place in the
 datagram.
+
+So until its handshake is over, a server takes a first flight and its 0-RTT packets
+from one address only, the one the flight was verified from. They are all a sender can
+make without message 2 (every other key depends on `e_s`, section 4.4), and message 2
+goes to that address: the connection that begins with a flight is at the address of
+the flight, and its handshake completes for somebody who receives there or not at all.
+For a client whose address changes before the handshake is over the attempt fails, as
+it does in QUIC, which allows no change of address before the handshake is confirmed
+(RFC 9000 section 9).
 
 ### 8.2 What a client accepts
 
@@ -706,7 +717,9 @@ than the amplification limit of section 8 allows.
   whose handshake completed takes the place of one whose handshake did not, at
   the address of its first flight or at one that lasted: a first flight with a
   client's address written on it begins a connection, but the handshake of that
-  connection does not complete at an address that is not the sender's. So
+  connection does not complete at an address that is not the sender's (until it
+  is over, the server hears a flight at the address it was verified from and
+  nowhere else, section 8). So
   first flights alone hold a place against a new connection of a client only
   until that connection's handshake completed. Somebody with a user's key can do
   more: complete handshakes from an address of his own and then write the
@@ -717,8 +730,9 @@ than the amplification limit of section 8 allows.
   the 30 seconds after which the address counts as his connection's own). Four
   such connections keep a new connection of the client from being known at that
   address for as long as their owner goes on. What that costs is bounded all the
-  same: it takes a new connection from the very address and port of the places
-  taken; that connection is not answered at once when its client changes port
+  same: it takes a connection that begins at the very address and port of the
+  places taken, or moves there; that connection is not answered at once when its
+  client changes port
   and has what QUIC does about a path that stopped answering, while the entry
   of its address is kept and a connection the table knew before is not touched.
   When the connected clients fill the table by
@@ -1005,6 +1019,15 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   being discarded before any other processing. The tests in `tests/silence.rs`
   (replaying every client datagram of a session twice, during and after the session)
   MUST be re-run for every library upgrade.
+* While a handshake runs, the library discards every packet that does not come from
+  the address its connection began at (`Connection::handle_packet`), so a client
+  whose address changes before the handshake is over fails with or without the rule
+  of section 8 on the address of a first flight and its 0-RTT packets. The rule is
+  there because the library alone does not keep a connection at the address on record
+  for its flight: it begins a connection with whatever first Initial packet it is
+  given, also with a flight sent again from another address when it dropped the first
+  one without a trace, which it does while as many attempts wait to be accepted as it
+  holds (`max_incoming`).
 
 ## 13. Proxy layer: hello and settings
 

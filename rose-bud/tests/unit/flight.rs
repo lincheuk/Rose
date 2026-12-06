@@ -69,19 +69,26 @@ fn life_of_an_entry() {
     let (s, verified) = sample();
     let other_dcid = random_array();
 
-    assert_eq!(cache.check(&s.ephemeral, &s.dcid), Seen::New);
-    assert!(!cache.dcid_live(&s.dcid));
+    let remote = s.flight.remote;
+    let elsewhere: SocketAddr = "127.0.0.1:1001".parse().unwrap();
+    assert_eq!(cache.check(&s.ephemeral, &s.dcid, remote), Seen::New);
+    assert!(!cache.begun_by(&s.dcid, remote));
     assert!(cache.begin_accept(&s.dcid).is_none());
     assert!(cache.take_verified(&s.ephemeral).is_none());
 
     assert!(cache.insert(s.ephemeral, s.dcid, s.flight.clone(), verified, now));
     assert_eq!(cache.len(), 1);
     // Pending: QUIC's own retransmissions pass, the same handshake message under another
-    // connection id is a replay.
-    assert_eq!(cache.check(&s.ephemeral, &s.dcid), Seen::Retransmission);
-    assert_eq!(cache.check(&s.ephemeral, &other_dcid), Seen::Replay);
-    assert!(cache.dcid_live(&s.dcid));
-    assert!(!cache.dcid_live(&other_dcid));
+    // connection id or from another address is a replay.
+    assert_eq!(
+        cache.check(&s.ephemeral, &s.dcid, remote),
+        Seen::Retransmission
+    );
+    assert_eq!(cache.check(&s.ephemeral, &other_dcid, remote), Seen::Replay);
+    assert_eq!(cache.check(&s.ephemeral, &s.dcid, elsewhere), Seen::Replay);
+    assert!(cache.begun_by(&s.dcid, remote));
+    assert!(!cache.begun_by(&s.dcid, elsewhere));
+    assert!(!cache.begun_by(&other_dcid, remote));
     // The session cannot take the state before the accept loop claimed the connection.
     assert!(cache.take_verified(&s.ephemeral).is_none());
 
@@ -92,8 +99,12 @@ fn life_of_an_entry() {
     assert_eq!(ephemeral, s.ephemeral);
     assert!(Arc::ptr_eq(&flight, &s.flight));
     assert!(cache.begin_accept(&s.dcid).is_none());
-    assert_eq!(cache.check(&s.ephemeral, &s.dcid), Seen::Retransmission);
-    assert!(cache.dcid_live(&s.dcid));
+    assert_eq!(
+        cache.check(&s.ephemeral, &s.dcid, remote),
+        Seen::Retransmission
+    );
+    assert_eq!(cache.check(&s.ephemeral, &s.dcid, elsewhere), Seen::Replay);
+    assert!(cache.begun_by(&s.dcid, remote));
 
     // The verified state is handed out once.
     let (verified, flight) = cache.take_verified(&s.ephemeral).unwrap();
@@ -103,9 +114,9 @@ fn life_of_an_entry() {
 
     // Finished: everything is a replay now, but the entry stays.
     cache.finish(&s.ephemeral);
-    assert_eq!(cache.check(&s.ephemeral, &s.dcid), Seen::Replay);
-    assert_eq!(cache.check(&s.ephemeral, &other_dcid), Seen::Replay);
-    assert!(!cache.dcid_live(&s.dcid));
+    assert_eq!(cache.check(&s.ephemeral, &s.dcid, remote), Seen::Replay);
+    assert_eq!(cache.check(&s.ephemeral, &other_dcid, remote), Seen::Replay);
+    assert!(!cache.begun_by(&s.dcid, remote));
     assert!(cache.begin_accept(&s.dcid).is_none());
     assert_eq!(cache.len(), 1);
     // Finishing something unknown, or twice, is harmless.
@@ -135,8 +146,11 @@ fn duplicates_are_refused() {
     // Another ephemeral key under a connection id that is taken.
     assert!(!cache.insert(c.ephemeral, a.dcid, c.flight.clone(), verified_c, now));
     assert_eq!(cache.len(), 1);
-    assert_eq!(cache.check(&c.ephemeral, &a.dcid), Seen::New);
-    assert!(!cache.dcid_live(&b.dcid));
+    assert_eq!(
+        cache.check(&c.ephemeral, &a.dcid, c.flight.remote),
+        Seen::New
+    );
+    assert!(!cache.begun_by(&b.dcid, b.flight.remote));
 }
 
 #[test]
@@ -151,7 +165,7 @@ fn capacity_and_expiry() {
     assert!(insert(&cache, start + Duration::from_secs(250)).is_none());
     assert_eq!(cache.len(), 3);
     assert_eq!(
-        cache.check(&first.ephemeral, &first.dcid),
+        cache.check(&first.ephemeral, &first.dcid, first.flight.remote),
         Seen::Retransmission
     );
 
@@ -161,10 +175,13 @@ fn capacity_and_expiry() {
     // At the end of its lifetime it makes room.
     let fourth = insert(&cache, start + ENTRY_LIFETIME).unwrap();
     assert_eq!(cache.len(), 3);
-    assert_eq!(cache.check(&first.ephemeral, &first.dcid), Seen::New);
-    assert!(!cache.dcid_live(&first.dcid));
     assert_eq!(
-        cache.check(&second.ephemeral, &second.dcid),
+        cache.check(&first.ephemeral, &first.dcid, first.flight.remote),
+        Seen::New
+    );
+    assert!(!cache.begun_by(&first.dcid, first.flight.remote));
+    assert_eq!(
+        cache.check(&second.ephemeral, &second.dcid, second.flight.remote),
         Seen::Retransmission
     );
 
@@ -173,10 +190,13 @@ fn capacity_and_expiry() {
     let fifth = insert(&cache, later).unwrap();
     assert_eq!(cache.len(), 1);
     for old in [&second, &third, &fourth] {
-        assert_eq!(cache.check(&old.ephemeral, &old.dcid), Seen::New);
+        assert_eq!(
+            cache.check(&old.ephemeral, &old.dcid, old.flight.remote),
+            Seen::New
+        );
         assert!(cache.begin_accept(&old.dcid).is_none());
     }
-    assert!(cache.dcid_live(&fifth.dcid));
+    assert!(cache.begun_by(&fifth.dcid, fifth.flight.remote));
 
     // The entry lifetime covers the whole timestamp window on both sides.
     assert!(ENTRY_LIFETIME.as_secs() > 2 * u64::from(crate::noise::TIMESTAMP_WINDOW_SECS));

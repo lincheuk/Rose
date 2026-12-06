@@ -187,7 +187,8 @@ pub struct BudStats {
     pub flights_malformed: u64,
     /// First flights rejected because of their timestamp.
     pub flights_stale: u64,
-    /// First flights rejected as replays.
+    /// First flights rejected as replays: seen before, and not the retransmission of a
+    /// handshake that is still in progress from the address it began at.
     pub flights_replayed: u64,
     /// First flights rejected because the hint, the user id or the user key was wrong.
     pub flights_unauthenticated: u64,
@@ -312,10 +313,12 @@ impl ServerShared {
         }
 
         // 3. Replay cache, read-only.
-        match self.cache.check(&message.ephemeral, &dcid) {
+        match self.cache.check(&message.ephemeral, &dcid, remote) {
             Seen::New => {}
             // QUIC retransmitting its own first flight: quinn deduplicates by packet number.
             Seen::Retransmission => return true,
+            // Also a flight on record that is sent again from another address while
+            // its handshake runs: see `admit_long` on 0-RTT packets.
             Seen::Replay => {
                 counters.replayed.fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -392,7 +395,7 @@ impl ServerShared {
 
     /// The rules for a long-header packet other than the Initial packet of a first
     /// flight, which [`ServerShared::admit_first_flight`] judges.
-    fn admit_long(&self, header: &LongHeader<'_>) -> bool {
+    fn admit_long(&self, header: &LongHeader<'_>, remote: SocketAddr) -> bool {
         // Any other version would make quinn answer with Version Negotiation.
         // Clients have no connection id of their own, so the source id is empty
         // in everything they send.
@@ -404,9 +407,19 @@ impl ServerShared {
             LongType::Initial | LongType::Handshake => {
                 header.token_len == 0 && self.cid.is_issued(header.dcid)
             }
-            // 0-RTT data following a first flight that was verified.
+            // 0-RTT data following a first flight that was verified, from the address
+            // of that flight. Until the handshake is over, nothing of a flight is taken
+            // from anywhere else. A flight and its 0-RTT packets are all a sender can
+            // make without the server's answer, which goes to the address on record
+            // ([`Flight::remote`]): the connection quinn has for a flight is at that
+            // address, and its handshake completes for somebody who receives there
+            // or not at all. quinn-proto 0.11.19 discards a packet from another
+            // address while a handshake runs as well (`Connection::handle_packet`),
+            // but it would begin the connection with a first flight sent again from
+            // elsewhere if it had dropped the first one, as it does when too many
+            // connections wait to be accepted.
             LongType::ZeroRtt => <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
-                .is_ok_and(|dcid| self.cache.dcid_live(&dcid)),
+                .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote)),
             // Clients never send Retry.
             LongType::Retry => false,
         }
@@ -421,8 +434,10 @@ impl ServerShared {
     /// is the connection id of the first flight the datagram began with, if it began
     /// with one: its 0-RTT packets come in the same datagram, before the flight is on
     /// record, and nothing else does. A client has no other keys yet, and packets of
-    /// another connection have no place in the datagram of a first flight.
-    fn admit_rest(&self, mut rest: &[u8], flight: Option<&[u8]>) -> bool {
+    /// another connection have no place in the datagram of a first flight. Whether
+    /// that datagram comes from the address of its flight is for
+    /// [`ServerShared::admit_first_flight`] to say, which is asked after this.
+    fn admit_rest(&self, mut rest: &[u8], flight: Option<&[u8]>, remote: SocketAddr) -> bool {
         while let Some(first) = rest.first() {
             if first & 0x80 == 0 {
                 // A 1-RTT packet has no length: it is the rest of the datagram.
@@ -438,7 +453,7 @@ impl ServerShared {
                         && header.version == BUD_VERSION
                         && header.scid.is_empty()
                 }
-                None => self.admit_long(&header),
+                None => self.admit_long(&header, remote),
             };
             if !admitted {
                 return false;
@@ -452,8 +467,8 @@ impl ServerShared {
 impl Admission for ServerShared {
     /// A first flight that was let through is on record under its connection id,
     /// with the address it came from, until its handshake is over. The same
-    /// datagram sent again from another address is let through as well (quinn sees
-    /// a duplicate), but is nobody's first flight.
+    /// datagram sent again from another address is not let through, and is nobody's
+    /// first flight.
     fn begins(&self, shape: Shape, datagram: &[u8], remote: SocketAddr) -> bool {
         shape == Shape::Long
             && LongHeader::parse(datagram).is_some_and(|header| {
@@ -486,12 +501,12 @@ impl Admission for ServerShared {
                     {
                         // What follows is looked at first: a first flight that is let
                         // through is recorded, and must then reach quinn.
-                        self.admit_rest(&datagram[header.packet_len..], Some(header.dcid))
+                        self.admit_rest(&datagram[header.packet_len..], Some(header.dcid), remote)
                             && self.admit_first_flight(datagram, &header, remote)
                     }
                     _ => {
-                        self.admit_long(&header)
-                            && self.admit_rest(&datagram[header.packet_len..], None)
+                        self.admit_long(&header, remote)
+                            && self.admit_rest(&datagram[header.packet_len..], None, remote)
                     }
                 }
             }
@@ -955,10 +970,11 @@ impl PathWatch {
 }
 
 /// The handshake of the connection that `kick` belongs to completed: its client
-/// answers at `remote`, the address of its first flight, and the table of reply
-/// ports has a place for it there from now on. The place is asked for here and not
-/// left to whoever follows the connection: a caller of [`BudListener::bind_ports`]
-/// may follow none.
+/// answers at `remote`, the address of its first flight (until here nothing of the
+/// flight was taken from another address, see `ServerShared::admit_long`), and the
+/// table of reply ports has a place for it there from now on. The place is asked
+/// for here and not left to whoever follows the connection: a caller of
+/// [`BudListener::bind_ports`] may follow none.
 fn confirm_path(kick: &Arc<PathKick>, socket: &BudSocket, remote: SocketAddr) {
     kick.confirm();
     if let Some(replies) = socket.replies() {
