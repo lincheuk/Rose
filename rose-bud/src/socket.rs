@@ -274,12 +274,15 @@ impl Wake for PortWaker {
 /// heard on. Entries exist only for sockets other than the first.
 ///
 /// A datagram gets an entry by passing the socket's filter, which needs no key: a
-/// recorded datagram passes it from any source address somebody writes on it. So a
-/// full table first gives up entries of addresses that no connection is known at,
-/// and only a client costs a connected client its entry: an address with a
-/// connection, or one whose datagram is a verified first flight. For the others a
-/// full table is searched at most once per second unless a whole share of it can
-/// go, so that made-up addresses cost no search each.
+/// recorded datagram passes it from any source address somebody writes on it. So
+/// the entry of an address at which a connection is known is never given up for
+/// another address: a full table gives up entries of addresses without a
+/// connection only, and an address with a connection or with a verified first
+/// flight gets its entry also when nothing can go for it. The size of the table
+/// bounds the entries of addresses without a connection; the others are as many
+/// as there are connections. For an address without a connection a full table is
+/// searched at most once per second unless a whole share of it can go, so that
+/// made-up addresses cost no search each.
 pub(crate) struct ReplyPorts {
     map: RwLock<HashMap<SocketAddr, ReplyEntry>>,
     /// The connections to tell when their client is heard on another socket.
@@ -294,8 +297,11 @@ pub(crate) struct ReplyPorts {
     evicted: AtomicU64,
     /// Datagrams that got no entry: the table was full, and nothing could go for them.
     refused: AtomicU64,
-    /// Entries of addresses without a connection, at most: those the last search of
-    /// a full table left, and every entry made since.
+    /// Entries of addresses without a connection: those the last search of a full
+    /// table left, and every entry made since. Too high by the entries made since
+    /// for addresses with a connection, which costs a search; too low by the
+    /// connections that ended since, which the next search finds, a second later
+    /// at most.
     spare: AtomicUsize,
     /// The second of the last search of a full table, plus one; 0: none yet.
     searched: AtomicU32,
@@ -373,34 +379,37 @@ impl ReplyPorts {
         paths.insert(Self::key(remote), Arc::downgrade(kick));
     }
 
-    /// The client of the connection that `kick` belongs to is at `remote` now, and
-    /// no longer at `gone` if that is given.
+    /// The client of the connection that `kick` belongs to is at `remote` now.
+    /// Returns whether the table knows that connection there.
     ///
-    /// An address at which another connection is known stays that connection's.
-    /// quinn changes to an address before it has verified it, so that `remote` may
-    /// be an address somebody wrote on a recorded datagram of this client: it must
-    /// not cost the client that is really there its place. (Of two connections that
-    /// come from one address, [`ReplyPorts::watch`] knows the later one.)
-    pub(crate) fn moved_to(
-        &self,
-        gone: Option<SocketAddr>,
-        remote: SocketAddr,
-        kick: &Arc<PathKick>,
-    ) {
+    /// It does not when another connection is known at `remote`. quinn changes to
+    /// an address before it has verified it, so that `remote` may be an address
+    /// somebody wrote on a recorded datagram of this client: it must not cost the
+    /// client that is really there its place. (Of two connections that begin at one
+    /// address, [`ReplyPorts::watch`] knows the later one.)
+    pub(crate) fn claim(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
         let remote = Self::key(remote);
-        let ours = |known: &Weak<PathKick>| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick));
         let mut paths = self.paths.lock().unwrap();
-        // Another connection may have come from the old address since.
-        if let Some(gone) = gone.map(Self::key) {
-            if paths.get(&gone).is_some_and(ours) {
-                paths.remove(&gone);
-            }
-        }
         match paths.get(&remote) {
-            Some(known) if known.strong_count() > 0 && !ours(known) => {}
+            Some(known) if std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)) => true,
+            Some(known) if known.strong_count() > 0 => false,
             _ => {
                 paths.insert(remote, Arc::downgrade(kick));
+                true
             }
+        }
+    }
+
+    /// The client of the connection that `kick` belongs to is no longer at
+    /// `remote`. Another connection may be known there since: that one stays.
+    pub(crate) fn release(&self, remote: SocketAddr, kick: &Arc<PathKick>) {
+        let remote = Self::key(remote);
+        let mut paths = self.paths.lock().unwrap();
+        if paths
+            .get(&remote)
+            .is_some_and(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
+        {
+            paths.remove(&remote);
         }
     }
 
@@ -508,9 +517,9 @@ impl ReplyPorts {
         (len / EVICTION_SHARE).max(1)
     }
 
-    /// Whether a search of the full table for an address that is no client's is
-    /// left out: less than a share of it is known to be without a connection, and
-    /// it was searched in this second already.
+    /// Whether a search of the full table is left out: less than a share of it is
+    /// known to be without a connection, and it was searched in this second
+    /// already.
     fn nothing_to_go(&self, len: usize, now: u32) -> bool {
         self.spare.load(Ordering::Relaxed) < Self::share(len)
             && self.searched.load(Ordering::Relaxed) == now.saturating_add(1)
@@ -521,21 +530,23 @@ impl ReplyPorts {
         paths.get(key).is_some_and(|kick| kick.strong_count() > 0)
     }
 
-    /// Makes room in a full table for the new address `key`, and returns whether
-    /// there is room now. `flight` says that the address sent a verified first
-    /// flight.
+    /// A full table and the new address `key`: returns whether the address gets an
+    /// entry, after making room for it if that is possible. `flight` says that the
+    /// address sent a verified first flight.
     ///
-    /// Entries that lapsed go first. Full of clients that are still there, the ones
-    /// heard longest ago go: a client that is still there gets its entry back with
-    /// its next datagram, whereas a client that never got one would be answered from
-    /// a port it does not listen to. A sixteenth of the table at once, so that a full
-    /// table is not searched for every new client.
+    /// Room is made by entries that lapsed, and then by a sixteenth of the table at
+    /// once, so that a full table is not searched for every new address: the
+    /// entries heard longest ago among the addresses without a connection. The
+    /// entry of an address with a connection never goes: anybody can write such an
+    /// address on a datagram, so that nothing a datagram shows before it is
+    /// decrypted may cost a connected client its entry.
     ///
-    /// Entries of addresses without a connection go before the others. Entries of
-    /// connected clients only go for a client: an address with a connection or with
-    /// a first flight. For any other address the table is only searched when a whole
-    /// share of it may go, or once in a second: what such an address costs must not
-    /// grow with the table.
+    /// A client (an address with a connection or with a first flight) gets its
+    /// entry also when no room could be made: the table then grows past its size,
+    /// by no more than there are connections. For any other address the table is
+    /// only searched when a whole share of it may go, or once in a second: what
+    /// such an address costs must not grow with the table. That holds for a client
+    /// as well, whose address is as easily written on a datagram.
     fn make_room(
         &self,
         map: &mut HashMap<SocketAddr, ReplyEntry>,
@@ -543,53 +554,38 @@ impl ReplyPorts {
         now: u32,
         flight: bool,
     ) -> bool {
-        let share = Self::share(map.len());
         let paths = self.paths.lock().unwrap();
-        let connected = |key: &SocketAddr| Self::connected(&paths, key);
-        let client = flight || connected(&key);
-        if !client && self.nothing_to_go(map.len(), now) {
-            return false;
+        let client = flight || Self::connected(&paths, &key);
+        if self.nothing_to_go(map.len(), now) {
+            return client;
         }
         self.searched
             .store(now.saturating_add(1), Ordering::Relaxed);
         self.searches.fetch_add(1, Ordering::Relaxed);
         self.sweep(map, now);
-        if map.len() < self.capacity {
-            return true;
-        }
 
-        // Addresses without a connection sort before connected clients, and within
-        // each by the second they were last heard in.
-        const CONNECTED: u64 = 1 << 32;
-        let rank = |key: &SocketAddr, entry: &ReplyEntry| {
-            u64::from(entry.seen.load(Ordering::Relaxed))
-                | if connected(key) { CONNECTED } else { 0 }
+        let mut spare: Vec<(u32, SocketAddr)> = map
+            .iter()
+            .filter(|(key, _)| !Self::connected(&paths, key))
+            .map(|(key, entry)| (entry.seen.load(Ordering::Relaxed), *key))
+            .collect();
+        let count = if map.len() < self.capacity {
+            0
+        } else {
+            Self::share(map.len()).min(spare.len())
         };
-        let mut ranks: Vec<u64> = map.iter().map(|(key, entry)| rank(key, entry)).collect();
-        let spare = ranks.iter().filter(|rank| **rank < CONNECTED).count();
-        if !client {
-            ranks.retain(|rank| *rank < CONNECTED);
+        if count > 0 {
+            // The `count` heard longest ago, in any order, come first.
+            if count < spare.len() {
+                spare.select_nth_unstable_by_key(count - 1, |(seen, _)| *seen);
+            }
+            for (_, gone) in &spare[..count] {
+                map.remove(gone);
+            }
+            self.evicted.fetch_add(count as u64, Ordering::Relaxed);
         }
-        let count = share.min(ranks.len());
-        self.spare
-            .store(spare.saturating_sub(count), Ordering::Relaxed);
-        if count == 0 {
-            return false;
-        }
-        let (older, cutoff, _) = ranks.select_nth_unstable(count - 1);
-        let cutoff = *cutoff;
-        // Times are whole seconds, and many clients are heard in the same one:
-        // every entry before the cutoff goes, and of those at the cutoff only as
-        // many as are still missing.
-        let mut ties = count - older.iter().filter(|rank| **rank < cutoff).count();
-        map.retain(|key, entry| {
-            let rank = rank(key, entry);
-            let goes = rank < cutoff || (rank == cutoff && ties > 0);
-            ties -= usize::from(goes && rank == cutoff);
-            !goes
-        });
-        self.evicted.fetch_add(count as u64, Ordering::Relaxed);
-        true
+        self.spare.store(spare.len() - count, Ordering::Relaxed);
+        map.len() < self.capacity || client
     }
 
     pub(crate) fn len(&self) -> usize {

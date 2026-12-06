@@ -120,9 +120,11 @@ pub struct BudListenerConfig {
     pub congestion_selector: Option<CongestionSelector>,
     /// A listener on several ports remembers for this many client addresses which port
     /// they were last heard on (only for clients that are not on the first port). When
-    /// the table is full entries are evicted, those of addresses without a connection
-    /// before those of connected clients; a client without an entry is answered from
-    /// the first port until its next datagram arrives.
+    /// the table is full, entries of addresses without a connection are evicted. The
+    /// entry of a connected client is not, and a connected client always gets one: the
+    /// number bounds the entries of other addresses, and the table can hold as many
+    /// more as there are connections. A client without an entry is answered from the
+    /// first port until its next datagram arrives.
     pub reply_ports_capacity: usize,
 }
 
@@ -827,8 +829,8 @@ impl PerConnection {
             PathWatch {
                 kick,
                 socket: socket.clone(),
-                remote: ReplyPorts::key(remote),
-                before: None,
+                stable: ReplyPorts::key(remote),
+                current: ReplyPorts::key(remote),
             }
         });
         transport.congestion = factory;
@@ -848,34 +850,73 @@ impl PerConnection {
 pub(crate) struct PathWatch {
     pub(crate) kick: Arc<PathKick>,
     socket: Arc<BudSocket>,
-    /// The client's address as the table knows it.
-    remote: SocketAddr,
-    /// The address before that one, which the table knows as well.
-    before: Option<SocketAddr>,
+    /// The address the client was at for long enough to be sure of: that of its
+    /// first flight, or a later one that lasted ([`PathWatch::settle`]).
+    stable: SocketAddr,
+    /// The address quinn has the client at, as far as the table could be told;
+    /// `stable` unless it changed a moment ago.
+    current: SocketAddr,
+}
+
+/// What [`PathWatch::follow`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Follow {
+    /// The address the table knows already.
+    Same,
+    /// Another address, which the table knows now.
+    Moved,
+    /// Another address, at which the table knows another connection: nothing
+    /// changed, and it is worth asking again.
+    Held,
 }
 
 impl PathWatch {
-    /// The connection's client is at `remote` now. A client whose address changed
-    /// (a new address mapping on its path; QUIC calls it a migration) is known to
-    /// the table at the addresses this was called with last and the time before.
+    /// quinn has the connection's client at `remote` now.
     ///
-    /// The address before the current one stays known because quinn changes to an
-    /// address before it has verified it, and goes back when the verification fails:
-    /// the address a client is really at must not be unknown in between, when
-    /// somebody sent one of its datagrams again from elsewhere.
-    pub(crate) fn follow(&mut self, remote: SocketAddr) {
+    /// quinn changes to an address before it has verified it, and goes back when
+    /// the verification fails. Somebody who sends a client's datagrams again from
+    /// elsewhere, faster than they arrive, makes it do that. So the table knows a
+    /// connection at two addresses: the one that lasted and the one quinn has now.
+    /// Whatever quinn tried in between is forgotten, and the address that lasted
+    /// only when the one after it lasted as well.
+    pub(crate) fn follow(&mut self, remote: SocketAddr) -> Follow {
         let remote = ReplyPorts::key(remote);
-        if remote == self.remote {
-            return;
+        if remote == self.current {
+            return Follow::Same;
         }
-        let gone = self
-            .before
-            .replace(self.remote)
-            .filter(|gone| *gone != remote);
+        let Some(replies) = self.socket.replies() else {
+            return Follow::Same;
+        };
+        if remote != self.stable && !replies.claim(remote, &self.kick) {
+            return Follow::Held;
+        }
+        if self.current != self.stable {
+            replies.release(self.current, &self.kick);
+        }
+        self.current = remote;
+        Follow::Moved
+    }
+
+    /// The address did not change for long enough: quinn has verified it, or it
+    /// would have gone back. The address before it is the client's no longer.
+    pub(crate) fn settle(&mut self) {
+        if self.current != self.stable {
+            if let Some(replies) = self.socket.replies() {
+                replies.release(self.stable, &self.kick);
+            }
+            self.stable = self.current;
+        }
+    }
+}
+
+impl Drop for PathWatch {
+    /// The table forgets the connection with whoever served it, not when the
+    /// table is next swept.
+    fn drop(&mut self) {
         if let Some(replies) = self.socket.replies() {
-            replies.moved_to(gone, remote, &self.kick);
+            replies.release(self.stable, &self.kick);
+            replies.release(self.current, &self.kick);
         }
-        self.remote = remote;
     }
 }
 

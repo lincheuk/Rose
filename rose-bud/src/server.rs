@@ -6,7 +6,7 @@ use crate::congestion::{
     BrutalFactory, CongestionControl, bbr_factory, cubic_factory, is_configurable_rate,
 };
 use crate::listener::{
-    BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
+    BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector, Follow,
     MAX_LISTEN_PORTS, ServerSettings,
 };
 use crate::ports::PortSet;
@@ -48,7 +48,8 @@ const REAP_INTERVAL: Duration = Duration::from_secs(10);
 /// this often,
 const PATH_LOOK: Duration = Duration::from_secs(1);
 /// and this many times: quinn goes back to the address before when the new one is
-/// not verified within three probe timeouts, which are seconds on a slow path.
+/// not verified within three probe timeouts, which are seconds on a slow path. An
+/// address that is the same at every one of these looks counts as verified.
 const PATH_LOOKS: u32 = 30;
 
 /// Configuration of a [`BudServer`].
@@ -531,25 +532,45 @@ impl<D: Dialer + 'static> BudServer<D> {
         // hears of it (`PathKick::path_changes`), and the table is told here. quinn
         // changes to an address before it has verified it and comes back without a
         // word to anybody when the verification fails, three probe timeouts later:
-        // for that the address is looked at again for a while.
+        // for that the address is looked at again for a while after it changed, and
+        // an address that is still the same after all those looks has lasted. It is
+        // also looked at again for as long as the table knows another connection at
+        // the client's address.
         let moved = path_watch.map(|mut watch| {
             let kick = watch.kick.clone();
             let connection = connection.clone();
             tokio::spawn(async move {
                 let mut looks = 0;
+                let mut held = false;
                 loop {
-                    tokio::select! {
+                    let looked = tokio::select! {
                         _ = kick.kicked() => {
                             if connection.send_datagram(crate::udp::probe()).is_err()
                                 && connection.close_reason().is_some()
                             {
                                 return;
                             }
+                            false
                         }
-                        _ = kick.path_changes() => looks = PATH_LOOKS,
-                        _ = tokio::time::sleep(PATH_LOOK), if looks > 0 => looks -= 1,
+                        _ = kick.path_changes() => false,
+                        _ = tokio::time::sleep(PATH_LOOK), if looks > 0 || held => true,
+                    };
+                    match watch.follow(connection.remote_address()) {
+                        Follow::Moved => {
+                            looks = PATH_LOOKS;
+                            held = false;
+                        }
+                        Follow::Held => held = true,
+                        Follow::Same => {
+                            held = false;
+                            if looked && looks > 0 {
+                                looks -= 1;
+                                if looks == 0 {
+                                    watch.settle();
+                                }
+                            }
+                        }
                     }
-                    watch.follow(connection.remote_address());
                 }
             })
         });

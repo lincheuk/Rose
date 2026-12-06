@@ -678,22 +678,28 @@ than the amplification limit of section 8 allows.
   port other than the first takes an entry in the server's table of reply ports. A
   full table makes room, and the entries it gives up must not be those of clients:
   a quiet client that lost its entry is answered from the first port until it sends
-  again. A server SHOULD therefore give up entries of addresses at which it knows no
-  connection before any other, and SHOULD let only a client take the entry of a
-  connected client: an address with a connection, or one whose datagram is a first
-  flight that passed section 8.1 from that address. (This implementation does both.
-  It knows a client at the address of its first flight and, once the client's
-  address changed, at the new address and the one before it. The library changes to an
-  address before it has verified it, so an address written on a recorded datagram
-  of a client is known as that client's as well, until the client's address changes
-  again; an address at which another connection is known is not taken that way. For
-  an address that is no client's a full table is searched when a sixteenth of it
-  can go, and otherwise once per second at most; a datagram that finds no room is
-  answered from the first port. A verified first flight makes a table full of
-  connected clients give up a sixteenth of its entries like any other new client:
-  whoever holds a user's key can have that many quiet clients answered from the
-  first port until they send again, for one key agreement on each side per
-  flight.)
+  again. The address of a connected client can be written on a datagram like any
+  other, so nothing such a datagram shows may cost another client its entry. A
+  server SHOULD therefore never give up the entry of an address at which it knows a
+  connection for the entry of another address, and SHOULD bound only the entries
+  of addresses without a connection. (This implementation does both: a full table
+  gives up entries of addresses without a connection, and an address with a
+  connection, or one whose datagram is a first flight that passed section 8.1 from
+  that address, gets its entry also when nothing could go; the table then holds
+  more entries than its size, by no more than there are connections. For any
+  address a full table is searched when a sixteenth of it can go, and otherwise
+  once per second at most; a datagram from an address without a connection that
+  finds no room is answered from the first port. It knows a client at the address
+  of its first flight and, once the client's address changed, at the new address
+  as well; once the new address has lasted 30 seconds, at that one alone. The
+  library changes to an address before it has verified it; an address it tried
+  and left, or one at which another connection is known, is not taken for the
+  client's. The first datagram from a new address of a client arrives before the
+  library has seen it: when the table is full of connected clients it gets no
+  entry, and the library's first answer to the new address leaves from the first
+  port; the second datagram gets the entry. A flood of made-up addresses below
+  the table's size costs a write to the table for each new address, which the
+  senders of all connections wait for.)
 * **Port sets: what an observer can do.** A change of port is visible: the same client
   address continues an established exchange with a new port of the same server without
   a handshake-sized datagram, and all ports a client uses are linked by its unchanged
@@ -940,19 +946,24 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   in flight, and the wrapper follows them from there with what `on_sent` and
   `on_congestion_event` report, so that the window of (4) closes inside a call. The
   server keeps, per client address, the socket it last heard from
-  (65 536 entries by default; when the table is full a sixteenth of it makes room:
-  the entries heard longest ago among the addresses without a connection first, and
-  those of connected clients only for a connected client or a verified first flight;
-  an entry lapses after the idle timeout; `BudStats::reply_ports_evicted`,
-  `BudStats::reply_ports_refused`); a client whose entry is gone is answered
-  from the first port until it sends again. The library follows a client to a new
+  (65 536 entries by default; when the table is full a sixteenth of it makes room,
+  the entries heard longest ago among the addresses without a connection; the
+  entry of a connected client is not given up, and a connected client or a verified
+  first flight gets an entry also when the table is full; an entry lapses after the
+  idle timeout; `BudStats::reply_ports_evicted`, `BudStats::reply_ports_refused`);
+  a client whose entry is gone is answered from the first port until it sends
+  again. The library follows a client to a new
   address without telling the application, but it makes the congestion controller
   of the new path then (`PathData::from_previous` clones the old one for an address
   in the same IPv4 network, `PathData::new` asks the factory otherwise): the wrapper
   of (4) takes that as the sign, and the server tells the table of reply ports where
-  the client is. The library also goes back to the address before, and tells nobody
-  at all, when the new one was not verified within three probe timeouts; so the
-  server looks at the address once per second for 30 seconds after each change. A listener reads its ports in turn, at
+  the client is. (`Connection::congestion_state` hands out a clone too. The library
+  asks the clone of a new path for its window at once, and nobody asks the other
+  one: the first question for the window is the sign.) The library also goes back
+  to the address before, and tells nobody at all, when the new one was not verified
+  within three probe timeouts; so the server looks at the address once per second
+  for 30 seconds after each change, and takes an address that is the same at all of
+  those looks for verified. A listener reads its ports in turn, at
   most 16 batches from one before the next, and reports to the library the smallest
   segmentation limit of its sockets. The tests in `tests/hopping.rs` MUST be re-run
   for every library upgrade.

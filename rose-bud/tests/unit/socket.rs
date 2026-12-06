@@ -779,7 +779,7 @@ fn a_full_reply_table_keeps_the_entries_of_connected_clients() {
 }
 
 /// A table full of connected clients has no room for an address without a
-/// connection, and makes room for one more connected client as before.
+/// connection, and grows for a client.
 #[test]
 fn a_reply_table_full_of_connected_clients_refuses_other_addresses() {
     use crate::congestion::PathKick;
@@ -814,24 +814,64 @@ fn a_reply_table_full_of_connected_clients_refuses_other_addresses() {
     assert_eq!((replies.searches(), replies.refused()), (2, 502));
     assert_eq!((replies.len(), replies.evicted()), (32, 0));
 
-    // A verified first flight is a client's: the two heard longest ago give way.
+    // A client gets its entry all the same, and no connected client loses its own
+    // for it: a verified first flight,
     let begins = addr("198.51.100.20:6000");
     replies.note(begins, 2, 41, true);
     assert_eq!(replies.get(begins), 2);
-    assert_eq!((replies.len(), replies.evicted()), (31, 2));
-    assert_eq!((replies.get(client(0)), replies.get(client(1))), (0, 0));
-    assert_eq!(replies.get(client(2)), 1);
-    // So is a connected client that comes without an entry. One slot is free.
+    assert_eq!((replies.len(), replies.evicted()), (33, 0));
+    // and a connected client that comes without an entry.
     let _one_more = connect(32);
     replies.heard_at(client(32), 3, 41);
-    assert_eq!((replies.get(client(32)), replies.len()), (3, 32));
-    replies.heard_at(client(0), 3, 42);
-    assert_eq!(replies.get(client(0)), 3);
-    // A share of the table went, two entries: first that of the first flight, of
-    // which no connection came, then the connected client heard longest ago.
-    assert_eq!(replies.get(begins), 0);
-    assert_eq!((replies.len(), replies.evicted()), (31, 4));
-    assert_eq!((replies.get(client(2)), replies.get(client(3))), (0, 1));
+    assert_eq!((replies.get(client(32)), replies.len()), (3, 34));
+    assert!((0..32).all(|index| replies.get(client(index)) == 1));
+    assert_eq!(replies.searches(), 2, "no search for them in that second");
+    // No connection came of the first flight: its entry is what the next search
+    // finds to go.
+    replies.heard_at(forged(502), 2, 42);
+    assert_eq!((replies.get(begins), replies.get(forged(502))), (0, 0));
+    assert_eq!((replies.len(), replies.evicted()), (33, 1));
+    assert_eq!((replies.searches(), replies.refused()), (3, 503));
+    assert!((0..33).all(|index| replies.get(client(index)) != 0));
+    drop(kicks);
+}
+
+/// Anybody can write the address of a connected client on a recorded datagram. Such
+/// a datagram moves that client's own entry and nobody else's, also when the table
+/// is full of connected clients and that client has no entry.
+#[test]
+fn the_address_of_a_connected_client_costs_no_other_client_its_entry() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(3600), 32);
+    let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
+    let kicks: Vec<_> = (0..33)
+        .map(|index| {
+            let kick = Arc::new(PathKick::default());
+            replies.watch(client(index), &kick);
+            kick
+        })
+        .collect();
+    for index in 0..32 {
+        replies.heard_at(client(index), 1, u32::from(index));
+    }
+    let untouched = || (0..32).all(|index| replies.get(client(index)) == 1);
+    // The last client is on the first port and has no entry. Its address on a
+    // datagram to another port:
+    replies.heard_at(client(32), 2, 50);
+    assert_eq!((replies.get(client(32)), replies.len()), (2, 33));
+    assert_eq!((replies.evicted(), replies.refused()), (0, 0));
+    assert!(untouched());
+    // On one to the first port, which takes the entry away; a made-up address for
+    // the room that left; and the client's address again.
+    let forged = addr("203.0.113.9:4000");
+    for _ in 0..100 {
+        replies.heard_at(client(32), 0, 50);
+        replies.heard_at(forged, 2, 50);
+        replies.heard_at(client(32), 2, 50);
+    }
+    assert_eq!(replies.evicted(), 0);
+    assert!(untouched());
+    assert_eq!(replies.get(client(32)), 2);
     drop(kicks);
 }
 
@@ -847,8 +887,7 @@ fn the_reply_table_follows_a_connection_to_a_new_address() {
     // Heard at the new address before anybody said so: no kick.
     replies.heard_at(after, 1, 1);
     assert!(!kick.open());
-    // An address nobody calls gone stays known.
-    replies.moved_to(None, after, &kick);
+    assert!(replies.claim(after, &kick));
     assert!(replies.knows(before) && replies.knows(after));
     replies.heard_at(after, 2, 2);
     assert!(kick.open());
@@ -856,14 +895,12 @@ fn the_reply_table_follows_a_connection_to_a_new_address() {
     // The old address may belong to another connection by then: that one stays.
     let other = Arc::new(PathKick::default());
     replies.watch(before, &other);
-    let third = addr("198.51.100.7:5000");
-    replies.moved_to(Some(before), third, &kick);
+    replies.release(before, &kick);
     replies.heard_at(before, 1, 3);
     assert!(other.open());
-    assert_eq!(replies.paths.lock().unwrap().len(), 3);
     // An address of this connection that is gone is forgotten.
-    replies.moved_to(Some(after), third, &kick);
-    assert!(!replies.knows(after) && replies.knows(third));
+    replies.release(after, &kick);
+    assert!(!replies.knows(after) && replies.knows(before));
 }
 
 /// quinn changes to an address before it has verified it, and anybody can write the
@@ -877,13 +914,14 @@ fn a_connection_does_not_take_the_address_of_another() {
     let (mover, victim) = (Arc::new(PathKick::default()), Arc::new(PathKick::default()));
     replies.watch(moving, &mover);
     replies.watch(taken, &victim);
-    replies.moved_to(None, taken, &mover);
+    assert!(!replies.claim(taken, &mover));
     replies.heard_at(taken, 1, 1);
     assert!(victim.open() && !mover.open());
 
     // Once that connection ended the address is free.
     drop(victim);
-    replies.moved_to(None, taken, &mover);
+    assert!(replies.claim(taken, &mover));
+    assert!(replies.claim(taken, &mover), "its own address already");
     replies.heard_at(taken, 2, 2);
     assert!(mover.open());
 }

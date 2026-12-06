@@ -764,6 +764,10 @@ impl PathKick {
     /// controller for an address in the same IPv4 network, `PathData::new` has the
     /// factory build one for any other, and `Connection::migrate` does one of the
     /// two before the address counts.
+    ///
+    /// It may also resolve when nothing changed: `Connection::congestion_state`
+    /// hands out a clone as well, and whoever asks that clone for its window looks
+    /// like a new path. The address says which it was.
     pub(crate) async fn path_changes(&self) {
         self.path.notified().await;
     }
@@ -849,6 +853,7 @@ impl ControllerFactory for AckWitness {
             kick: self.kick.clone(),
             mtu: current_mtu,
             flight: 0,
+            copied: AtomicBool::new(false),
         })
     }
 }
@@ -875,6 +880,13 @@ struct Witnessed {
     mtu: u16,
     /// Bytes in flight, as far as a controller is told.
     flight: u64,
+    /// This controller is a clone that was not asked for its window yet. quinn
+    /// clones the controller for a new path and asks that one for its window at
+    /// once (`PathData::from_previous`, for the pacer); it also clones it for
+    /// `Connection::congestion_state`, which the datagram budget of a Brutal
+    /// connection calls every 50 ms and which nobody asks for a window. So the
+    /// first question for the window is what tells a change of address.
+    copied: AtomicBool,
 }
 
 impl Controller for Witnessed {
@@ -932,6 +944,9 @@ impl Controller for Witnessed {
     /// flight. quinn sends a datagram while what is in flight and the datagram stay
     /// below the window, hence one datagram more than are to go.
     fn window(&self) -> u64 {
+        if self.copied.load(Ordering::Relaxed) && self.copied.swap(false, Ordering::Relaxed) {
+            self.kick.path_changed();
+        }
         let window = self.inner.window();
         match self.kick.left() {
             0 => window,
@@ -948,13 +963,13 @@ impl Controller for Witnessed {
 
     fn clone_box(&self) -> Box<dyn Controller> {
         // quinn clones the controller for a new path, on which nothing is in flight.
-        self.kick.path_changed();
         Box::new(Self {
             inner: self.inner.clone_box(),
             hop: self.hop.clone(),
             kick: self.kick.clone(),
             mtu: self.mtu,
             flight: 0,
+            copied: AtomicBool::new(true),
         })
     }
 

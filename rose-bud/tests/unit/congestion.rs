@@ -996,8 +996,10 @@ async fn a_kick_wakes_whoever_waits_for_it() {
 }
 
 /// quinn tells nobody that a peer's address changed, but it makes the controller of
-/// the new path: a clone for an address in the same network, a new one from the
-/// factory otherwise. The first controller of a connection is no change.
+/// the new path: a clone for an address in the same network, which it asks for its
+/// window at once, a new one from the factory otherwise. The first controller of a
+/// connection is no change, and neither is the clone quinn hands out for
+/// `Connection::congestion_state`, which nobody asks for a window.
 #[tokio::test]
 async fn a_controller_for_another_path_says_that_the_address_changed() {
     async fn changed(kick: &PathKick) -> bool {
@@ -1009,10 +1011,21 @@ async fn a_controller_for_another_path_says_that_the_address_changed() {
     let kick = Arc::new(PathKick::default());
     let factory = AckWitness::kicked(Some(bbr_factory()), kick.clone());
     let first = factory.clone().build(now, MTU);
+    let _ = first.window();
     assert!(!changed(&kick).await);
-    let _same_network = first.clone_box();
+
+    // What the datagram budget does every 50 ms on a Brutal connection.
+    for _ in 0..3 {
+        let _ = first.clone_box().into_any();
+    }
+    assert!(!changed(&kick).await);
+
+    let same_network = first.clone_box();
+    let _ = same_network.window();
     assert!(changed(&kick).await);
+    let _ = same_network.window();
     assert!(!changed(&kick).await);
+
     let _other_network = factory.build(now, MTU);
     assert!(changed(&kick).await);
     assert!(!changed(&kick).await);
