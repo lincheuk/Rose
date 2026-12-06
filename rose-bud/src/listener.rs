@@ -520,7 +520,8 @@ pub struct BudIncoming {
     /// The client's address when the first flight arrived.
     pub remote_address: SocketAddr,
     /// On a listener with several ports: given when the client is heard on another
-    /// port than before.
+    /// port than before, and how the table of reply ports follows the client to
+    /// another address.
     pub(crate) path_kick: Option<PathWatch>,
     state: watch::Receiver<HandshakeState>,
 }
@@ -576,6 +577,14 @@ impl BudListener {
     /// listener: a connection is not bound to a port, and each client is answered from
     /// the port it was last heard on. At most [`MAX_LISTEN_PORTS`] ports; if one cannot
     /// be bound, none is served. Must be called inside a Tokio runtime.
+    ///
+    /// A connection taken from this listener directly keeps what the listener set
+    /// up for the address of its first flight: a change of port there is noticed,
+    /// and the reply port of that address is kept. That the listener goes on doing
+    /// so after the client's address changed (a NAT that gave it another mapping)
+    /// is the work of [`crate::BudServer`], which follows each connection it
+    /// serves; without it such a client is served like one of a listener on one
+    /// port, by what QUIC does about a path that stopped answering.
     pub fn bind_ports(ip: IpAddr, ports: &PortSet, config: BudListenerConfig) -> Result<Self> {
         if ports.len() > MAX_LISTEN_PORTS {
             return Err(Error::Config(
@@ -823,14 +832,15 @@ impl PerConnection {
         let kick = socket.map(|socket| {
             let kick = Arc::new(PathKick::default());
             factory = Some(AckWitness::kicked(factory.take(), kick.clone()));
-            if let Some(replies) = socket.replies() {
-                replies.watch(remote, &kick);
-            }
+            let known = socket
+                .replies()
+                .is_some_and(|replies| replies.claim(remote, &kick));
             PathWatch {
                 kick,
                 socket: socket.clone(),
                 stable: ReplyPorts::key(remote),
                 current: ReplyPorts::key(remote),
+                known,
             }
         });
         transport.congestion = factory;
@@ -847,6 +857,12 @@ impl PerConnection {
 /// table gives `kick` when the client at the connection's address is heard on
 /// another port than before, and keeps the entry of that address while others have
 /// to go.
+///
+/// The table knows the connection for as long as the connection lives, not for as
+/// long as this value does: the connection's congestion controllers hold `kick` as
+/// well. Whoever drops this value keeps the kick and the entry at the address of
+/// the first flight, and gives up only that the table follows the client to
+/// another address.
 pub(crate) struct PathWatch {
     pub(crate) kick: Arc<PathKick>,
     socket: Arc<BudSocket>,
@@ -856,17 +872,21 @@ pub(crate) struct PathWatch {
     /// The address quinn has the client at, as far as the table could be told;
     /// `stable` unless it changed a moment ago.
     current: SocketAddr,
+    /// Whether the table knows the connection at `stable`. It does not when the
+    /// connection began at an address at which the table knew as many others as
+    /// it knows at one address.
+    known: bool,
 }
 
 /// What [`PathWatch::follow`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Follow {
-    /// The address the table knows already.
+    /// The address the table knows the connection at already.
     Same,
-    /// Another address, which the table knows now.
+    /// Another address, at which the table knows the connection now.
     Moved,
-    /// Another address, at which the table knows another connection: nothing
-    /// changed, and it is worth asking again.
+    /// An address at which the table could not be told of the connection, for
+    /// the others it knows there: nothing changed, and it is worth asking again.
     Held,
 }
 
@@ -881,20 +901,29 @@ impl PathWatch {
     /// only when the one after it lasted as well.
     pub(crate) fn follow(&mut self, remote: SocketAddr) -> Follow {
         let remote = ReplyPorts::key(remote);
-        if remote == self.current {
-            return Follow::Same;
-        }
         let Some(replies) = self.socket.replies() else {
             return Follow::Same;
         };
-        if remote != self.stable && !replies.claim(remote, &self.kick) {
-            return Follow::Held;
+        if !self.known {
+            self.known = replies.claim(self.stable, &self.kick);
         }
-        if self.current != self.stable {
-            replies.release(self.current, &self.kick);
+        if remote != self.current {
+            if remote != self.stable && !replies.claim(remote, &self.kick) {
+                return Follow::Held;
+            }
+            if self.current != self.stable {
+                replies.release(self.current, &self.kick);
+            }
+            self.current = remote;
+            if remote != self.stable || self.known {
+                return Follow::Moved;
+            }
         }
-        self.current = remote;
-        Follow::Moved
+        if self.current == self.stable && !self.known {
+            Follow::Held
+        } else {
+            Follow::Same
+        }
     }
 
     /// The address did not change for long enough: quinn has verified it, or it
@@ -905,17 +934,7 @@ impl PathWatch {
                 replies.release(self.stable, &self.kick);
             }
             self.stable = self.current;
-        }
-    }
-}
-
-impl Drop for PathWatch {
-    /// The table forgets the connection with whoever served it, not when the
-    /// table is next swept.
-    fn drop(&mut self) {
-        if let Some(replies) = self.socket.replies() {
-            replies.release(self.stable, &self.kick);
-            replies.release(self.current, &self.kick);
+            self.known = true;
         }
     }
 }

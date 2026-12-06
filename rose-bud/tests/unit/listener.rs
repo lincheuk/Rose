@@ -204,12 +204,13 @@ async fn a_connection_is_known_at_the_address_that_lasted_and_the_current_one() 
     let (first, second, third) = (at(4000), at(4001), at(4002));
     let forged = |port: u16| SocketAddr::from(([203, 0, 113, 77], port));
     let kick = Arc::new(PathKick::default());
-    replies.watch(first, &kick);
+    assert!(replies.claim(first, &kick));
     let mut watch = PathWatch {
         kick: kick.clone(),
         socket: socket.clone(),
         stable: first,
         current: first,
+        known: true,
     };
     let known = |addresses: [SocketAddr; 4]| addresses.map(|address| replies.knows(address));
     assert_eq!(watch.follow(first), Follow::Same);
@@ -245,28 +246,112 @@ async fn a_connection_is_known_at_the_address_that_lasted_and_the_current_one() 
         [false, true, false, false]
     );
 
-    // An address at which another connection is known is not taken, and nothing
-    // changes until that connection ended.
-    let other = Arc::new(PathKick::default());
-    replies.watch(third, &other);
+    // An address at which the table knows as many connections as it knows at one
+    // address: nothing changes until one of them ended.
+    let mut others: Vec<_> = (0..4).map(|_| Arc::new(PathKick::default())).collect();
+    for other in &others {
+        assert!(replies.claim(third, other));
+    }
     assert_eq!(watch.follow(third), Follow::Held);
     assert_eq!(watch.follow(third), Follow::Held);
     assert_eq!(watch.follow(second), Follow::Same);
-    drop(other);
-    assert_eq!(
-        known([first, second, third, forged(1)]),
-        [false, true, false, false]
-    );
+    others.pop();
     assert_eq!(watch.follow(third), Follow::Moved);
+    assert_eq!(watch.follow(third), Follow::Same);
+    // The others ended: the address is known for this connection alone.
+    drop(others);
     assert_eq!(
         known([first, second, third, forged(1)]),
         [false, true, true, false]
     );
 
-    // The table forgets the connection with its watch.
+    // The table knows the connection for as long as its controllers live, which
+    // hold the kick as well; not only for as long as somebody follows it.
     drop(watch);
-    assert_eq!(known([first, second, third, forged(1)]), [false; 4]);
+    assert_eq!(
+        known([first, second, third, forged(1)]),
+        [false, true, true, false]
+    );
     drop(kick);
+    assert_eq!(known([first, second, third, forged(1)]), [false; 4]);
+}
+
+/// A connection can begin at an address at which the table knows as many others as
+/// it knows at one address. It is told of the connection once there is room, and
+/// follows the connection to another address in the meantime.
+#[tokio::test]
+async fn a_connection_the_table_could_not_be_told_of_is_told_later() {
+    use crate::congestion::PathKick;
+    use crate::socket::{BudSocket, ReplyPorts, SocketCounters};
+    let f = fixture();
+    let sockets = (0..2)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let socket = Arc::new(
+        BudSocket::listening(
+            sockets,
+            ReplyPorts::new(Duration::from_secs(60), 16),
+            Mask::new(f.shared.deployment.mask_key()),
+            f.shared.clone(),
+            Arc::new(SocketCounters::default()),
+        )
+        .unwrap(),
+    );
+    let replies = socket.replies().unwrap();
+    let at = |port: u16| SocketAddr::from(([198, 51, 100, 7], port));
+    let (first, second) = (at(4000), at(4001));
+    let mut others: Vec<_> = (0..4).map(|_| Arc::new(PathKick::default())).collect();
+    for other in &others {
+        assert!(replies.claim(first, other));
+    }
+    let kick = Arc::new(PathKick::default());
+    let known = replies.claim(first, &kick);
+    assert!(!known);
+    let mut watch = PathWatch {
+        kick: kick.clone(),
+        socket: socket.clone(),
+        stable: first,
+        current: first,
+        known,
+    };
+    assert_eq!(watch.follow(first), Follow::Held);
+    replies.heard_at(first, 1, 1);
+    assert!(others.iter().all(|other| other.open()) && !kick.open());
+
+    // To another address and back, which is still not this connection's.
+    assert_eq!(watch.follow(second), Follow::Moved);
+    assert_eq!(watch.follow(second), Follow::Same);
+    assert!(replies.knows(second));
+    assert_eq!(watch.follow(first), Follow::Held);
+    assert!(!replies.knows(second));
+
+    // One of the others ended.
+    others.pop();
+    assert_eq!(watch.follow(first), Follow::Same);
+    drop(others);
+    assert!(replies.knows(first));
+    replies.heard_at(first, 0, 2);
+    assert!(kick.open());
+
+    // An address that lasted is the connection's own in any case.
+    let mut others: Vec<_> = (0..4).map(|_| Arc::new(PathKick::default())).collect();
+    let third = at(4002);
+    let late = Arc::new(PathKick::default());
+    for other in &others {
+        assert!(replies.claim(third, other));
+    }
+    let mut watch = PathWatch {
+        kick: late.clone(),
+        socket: socket.clone(),
+        stable: third,
+        current: third,
+        known: replies.claim(third, &late),
+    };
+    assert_eq!(watch.follow(second), Follow::Moved);
+    watch.settle();
+    others.clear();
+    assert_eq!(watch.follow(second), Follow::Same);
+    assert!(replies.knows(second) && !replies.knows(third));
 }
 
 #[test]

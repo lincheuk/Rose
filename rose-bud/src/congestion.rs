@@ -761,13 +761,15 @@ impl PathKick {
 
     /// Resolves after the peer's address changed (or at once, if it did since the
     /// last call). quinn tells nobody else: `PathData::from_previous` clones the
-    /// controller for an address in the same IPv4 network, `PathData::new` has the
-    /// factory build one for any other, and `Connection::migrate` does one of the
-    /// two before the address counts.
+    /// controller for the same IPv4 address with another port, `PathData::new`
+    /// has the factory build one for any other address, and `Connection::migrate`
+    /// does one of the two before the address counts.
     ///
-    /// It may also resolve when nothing changed: `Connection::congestion_state`
-    /// hands out a clone as well, and whoever asks that clone for its window looks
-    /// like a new path. The address says which it was.
+    /// It may also resolve when nothing changed: the factory builds the controller
+    /// of the first path as well (and one more wherever somebody asks it what it
+    /// builds), and `Connection::congestion_state` hands out a clone, so that
+    /// whoever asks that clone for its window looks like a new path. The address
+    /// says which it was.
     pub(crate) async fn path_changes(&self) {
         self.path.notified().await;
     }
@@ -808,8 +810,6 @@ pub(crate) struct AckWitness {
     inner: SharedControllerFactory,
     hop: Option<Arc<HopShared>>,
     kick: Arc<PathKick>,
-    /// The controller of the connection's first path was built.
-    built: AtomicBool,
 }
 
 impl AckWitness {
@@ -823,7 +823,6 @@ impl AckWitness {
             inner: inner.unwrap_or_else(cubic_factory),
             kick: hop.kick().clone(),
             hop: Some(hop),
-            built: AtomicBool::new(false),
         })
     }
 
@@ -836,17 +835,17 @@ impl AckWitness {
             inner: inner.unwrap_or_else(cubic_factory),
             hop: None,
             kick,
-            built: AtomicBool::new(false),
         })
     }
 }
 
 impl ControllerFactory for AckWitness {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        // Every controller after the first is for an address the peer moved to.
-        if self.built.swap(true, Ordering::Relaxed) {
-            self.kick.path_changed();
-        }
+        // For the first path, or for an address the peer moved to: which of the
+        // two, the address says to whoever is told. It is told here and not at the
+        // first question for the window, which quinn asks only when it has data
+        // to send.
+        self.kick.path_changed();
         Box::new(Witnessed {
             inner: self.inner.clone().build(now, current_mtu),
             hop: self.hop.clone(),

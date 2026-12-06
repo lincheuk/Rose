@@ -1356,11 +1356,26 @@ async fn every_brutal_connection_stays_paced() {
         let loads = (Load::upload(&client).await, Load::download(&client).await);
         clients.push((client, loads));
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Hundreds of wake-ups are asked for, on whichever thread the driver runs, and
+    // each is collected. How long a hundred of them take is the machine's business
+    // (three connections and their loads on one core take several seconds), so the
+    // count is waited for and not expected after a fixed time; a connection that
+    // stopped pacing stays so, and is found below however long it took.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (client, _) in &clients {
+        let handle = client.brutal().expect("handle");
+        while handle.pacing_wakes() <= 100 && handle.is_paced() {
+            assert!(
+                Instant::now() < deadline,
+                "{} wake-ups",
+                handle.pacing_wakes()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
     for (index, (client, _)) in clients.iter().enumerate() {
         let handle = client.brutal().expect("handle");
-        // Hundreds of wake-ups were asked for, on whichever thread the driver ran,
-        // and each was collected.
         assert!(handle.pacing_wakes() > 100, "{}", handle.pacing_wakes());
         assert!(handle.is_paced());
         assert!(paces(&client.connection().expect("connection")));

@@ -534,16 +534,33 @@ impl<D: Dialer + 'static> BudServer<D> {
         // word to anybody when the verification fails, three probe timeouts later:
         // for that the address is looked at again for a while after it changed, and
         // an address that is still the same after all those looks has lasted. It is
-        // also looked at again for as long as the table knows another connection at
-        // the client's address.
+        // also looked at again for as long as the table could not be told of the
+        // connection, for the others it knows at the client's address; that can be
+        // so from the first flight on.
         let moved = path_watch.map(|mut watch| {
             let kick = watch.kick.clone();
             let connection = connection.clone();
             tokio::spawn(async move {
                 let mut looks = 0;
-                let mut held = false;
+                let mut looked = false;
                 loop {
-                    let looked = tokio::select! {
+                    let held = match watch.follow(connection.remote_address()) {
+                        Follow::Moved => {
+                            looks = PATH_LOOKS;
+                            false
+                        }
+                        Follow::Held => true,
+                        Follow::Same => {
+                            if looked && looks > 0 {
+                                looks -= 1;
+                                if looks == 0 {
+                                    watch.settle();
+                                }
+                            }
+                            false
+                        }
+                    };
+                    looked = tokio::select! {
                         _ = kick.kicked() => {
                             if connection.send_datagram(crate::udp::probe()).is_err()
                                 && connection.close_reason().is_some()
@@ -555,22 +572,6 @@ impl<D: Dialer + 'static> BudServer<D> {
                         _ = kick.path_changes() => false,
                         _ = tokio::time::sleep(PATH_LOOK), if looks > 0 || held => true,
                     };
-                    match watch.follow(connection.remote_address()) {
-                        Follow::Moved => {
-                            looks = PATH_LOOKS;
-                            held = false;
-                        }
-                        Follow::Held => held = true,
-                        Follow::Same => {
-                            held = false;
-                            if looked && looks > 0 {
-                                looks -= 1;
-                                if looks == 0 {
-                                    watch.settle();
-                                }
-                            }
-                        }
-                    }
                 }
             })
         });

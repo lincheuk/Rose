@@ -996,10 +996,11 @@ async fn a_kick_wakes_whoever_waits_for_it() {
 }
 
 /// quinn tells nobody that a peer's address changed, but it makes the controller of
-/// the new path: a clone for an address in the same network, which it asks for its
-/// window at once, a new one from the factory otherwise. The first controller of a
-/// connection is no change, and neither is the clone quinn hands out for
-/// `Connection::congestion_state`, which nobody asks for a window.
+/// the new path: a clone for the same address with another port, which it asks for
+/// its window at once, a new one from the factory otherwise. Whatever the factory
+/// builds says so at once (the first controller of a connection as well: the
+/// address tells whoever hears it that nothing changed); the clone quinn hands out
+/// for `Connection::congestion_state`, which nobody asks for a window, says nothing.
 #[tokio::test]
 async fn a_controller_for_another_path_says_that_the_address_changed() {
     async fn changed(kick: &PathKick) -> bool {
@@ -1010,7 +1011,12 @@ async fn a_controller_for_another_path_says_that_the_address_changed() {
     let now = Instant::now();
     let kick = Arc::new(PathKick::default());
     let factory = AckWitness::kicked(Some(bbr_factory()), kick.clone());
+    // What `BudTransport::build` does to learn what the factory builds, and then
+    // the controller of the first path: one sign for both, if nobody listened in
+    // between.
+    assert!(!builds_brutal(&factory));
     let first = factory.clone().build(now, MTU);
+    assert!(changed(&kick).await);
     let _ = first.window();
     assert!(!changed(&kick).await);
 
@@ -1020,13 +1026,13 @@ async fn a_controller_for_another_path_says_that_the_address_changed() {
     }
     assert!(!changed(&kick).await);
 
-    let same_network = first.clone_box();
-    let _ = same_network.window();
+    let other_port = first.clone_box();
+    let _ = other_port.window();
     assert!(changed(&kick).await);
-    let _ = same_network.window();
+    let _ = other_port.window();
     assert!(!changed(&kick).await);
 
-    let _other_network = factory.build(now, MTU);
+    let _other_address = factory.build(now, MTU);
     assert!(changed(&kick).await);
     assert!(!changed(&kick).await);
 }

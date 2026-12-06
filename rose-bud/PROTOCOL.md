@@ -693,8 +693,14 @@ than the amplification limit of section 8 allows.
   of its first flight and, once the client's address changed, at the new address
   as well; once the new address has lasted 30 seconds, at that one alone. The
   library changes to an address before it has verified it; an address it tried
-  and left, or one at which another connection is known, is not taken for the
-  client's. The first datagram from a new address of a client arrives before the
+  and left is not taken for the client's. Several connections can be known at one
+  address (a client that began again before the server gave its last connection
+  up; a first flight of somebody who holds a user's key and wrote that address on
+  it), and none of them costs another what the table does for it, whichever of
+  them ends first; the table knows 4 connections at one address and is told of
+  one more once one of those ended. When the connected clients fill the table by
+  themselves, entries of addresses without a connection still go by sixteenths,
+  although the address that asked gets none. The first datagram from a new address of a client arrives before the
   library has seen it: when the table is full of connected clients it gets no
   entry, and the library's first answer to the new address leaves from the first
   port; the second datagram gets the entry. A flood of made-up addresses below
@@ -954,8 +960,8 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   a client whose entry is gone is answered from the first port until it sends
   again. The library follows a client to a new
   address without telling the application, but it makes the congestion controller
-  of the new path then (`PathData::from_previous` clones the old one for an address
-  in the same IPv4 network, `PathData::new` asks the factory otherwise): the wrapper
+  of the new path then (`PathData::from_previous` clones the old one for the same
+  IPv4 address with another port, `PathData::new` asks the factory otherwise): the wrapper
   of (4) takes that as the sign, and the server tells the table of reply ports where
   the client is. (`Connection::congestion_state` hands out a clone too. The library
   asks the clone of a new path for its window at once, and nobody asks the other

@@ -697,9 +697,10 @@ fn a_change_of_socket_kicks_the_connection_of_that_client() {
     let replies = ReplyPorts::new(Duration::from_secs(60), 16);
     let (client, other) = (addr("198.51.100.7:4000"), addr("198.51.100.8:4000"));
     // Every step gets a kick of its own: one kick is not given twice in a moment.
+    // The connection of the step before ended by then.
     let watch = |remote| {
         let kick = Arc::new(PathKick::default());
-        replies.watch(remote, &kick);
+        replies.claim(remote, &kick);
         kick
     };
 
@@ -711,6 +712,7 @@ fn a_change_of_socket_kicks_the_connection_of_that_client() {
     replies.heard_at(client, 2, 2);
     assert!(kick.open());
     // Staying there, and what another client does, changes nothing.
+    drop(kick);
     let kick = watch(client);
     replies.heard_at(client, 2, 3);
     replies.heard_at(other, 1, 3);
@@ -719,14 +721,15 @@ fn a_change_of_socket_kicks_the_connection_of_that_client() {
     // On to a third socket, and back to the first.
     replies.heard_at(client, 1, 5);
     assert!(kick.open());
+    drop(kick);
     let kick = watch(client);
     replies.heard_at(client, 0, 6);
     assert!(kick.open());
     assert_eq!(replies.len(), 0);
 
     // A connection that ended is forgotten with its client's next move.
-    let kick = watch(client);
     drop(kick);
+    drop(watch(client));
     replies.heard_at(client, 1, 7);
     assert!(replies.paths.lock().unwrap().is_empty());
     assert_eq!(replies.get(client), 1);
@@ -745,7 +748,7 @@ fn a_full_reply_table_keeps_the_entries_of_connected_clients() {
     let kicks: Vec<_> = (0..8)
         .map(|index| {
             let kick = Arc::new(PathKick::default());
-            replies.watch(client(index), &kick);
+            replies.claim(client(index), &kick);
             replies.heard_at(client(index), 1, 0);
             kick
         })
@@ -787,7 +790,7 @@ fn a_reply_table_full_of_connected_clients_refuses_other_addresses() {
     let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
     let connect = |index: u16| {
         let kick = Arc::new(PathKick::default());
-        replies.watch(client(index), &kick);
+        replies.claim(client(index), &kick);
         kick
     };
     let kicks: Vec<_> = (0..32)
@@ -847,7 +850,7 @@ fn the_address_of_a_connected_client_costs_no_other_client_its_entry() {
     let kicks: Vec<_> = (0..33)
         .map(|index| {
             let kick = Arc::new(PathKick::default());
-            replies.watch(client(index), &kick);
+            replies.claim(client(index), &kick);
             kick
         })
         .collect();
@@ -883,7 +886,7 @@ fn the_reply_table_follows_a_connection_to_a_new_address() {
     let replies = ReplyPorts::new(Duration::from_secs(60), 16);
     let (before, after) = (addr("198.51.100.7:4000"), addr("198.51.100.7:4711"));
     let kick = Arc::new(PathKick::default());
-    replies.watch(before, &kick);
+    replies.claim(before, &kick);
     // Heard at the new address before anybody said so: no kick.
     replies.heard_at(after, 1, 1);
     assert!(!kick.open());
@@ -894,7 +897,7 @@ fn the_reply_table_follows_a_connection_to_a_new_address() {
 
     // The old address may belong to another connection by then: that one stays.
     let other = Arc::new(PathKick::default());
-    replies.watch(before, &other);
+    replies.claim(before, &other);
     replies.release(before, &kick);
     replies.heard_at(before, 1, 3);
     assert!(other.open());
@@ -903,27 +906,85 @@ fn the_reply_table_follows_a_connection_to_a_new_address() {
     assert!(!replies.knows(after) && replies.knows(before));
 }
 
-/// quinn changes to an address before it has verified it, and anybody can write the
-/// address of another client on a recorded datagram: the connection known at an
-/// address keeps it for as long as it lives.
+/// A second connection can begin where a first one lives: the same client again
+/// before the server gave the first one up, or a first flight of somebody who
+/// holds a user's key and wrote that address on it. Neither costs the other its
+/// place, whichever of them ends first.
 #[test]
-fn a_connection_does_not_take_the_address_of_another() {
+fn a_connection_that_ends_costs_another_at_its_address_nothing() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(60), 1);
+    let (address, other) = (addr("198.51.100.7:4000"), addr("203.0.113.5:6000"));
+    let first = Arc::new(PathKick::default());
+    assert!(replies.claim(address, &first));
+    replies.heard_at(address, 1, 1);
+    let second = Arc::new(PathKick::default());
+    assert!(replies.claim(address, &second));
+    assert!(replies.claim(address, &first), "known there already");
+    assert_eq!(replies.paths.lock().unwrap()[&address].len(), 2);
+    drop(second);
+
+    // The first one is still kicked, and its entry in a full table still kept.
+    assert!(replies.knows(address));
+    replies.heard_at(other, 1, 2);
+    assert_eq!((replies.get(address), replies.get(other)), (1, 0));
+    replies.heard_at(address, 2, 3);
+    assert!(first.open());
+    assert_eq!(replies.paths.lock().unwrap()[&address].len(), 1);
+
+    // The other way round: the one that came later outlives the first.
+    let later = Arc::new(PathKick::default());
+    assert!(replies.claim(address, &later));
+    drop(first);
+    assert!(replies.knows(address));
+    replies.heard_at(address, 1, 4);
+    assert!(later.open());
+    replies.release(address, &later);
+    assert!(!replies.knows(address));
+    assert!(replies.paths.lock().unwrap().is_empty());
+}
+
+/// Every connection known at an address is kicked when the client there changes
+/// socket, and the table knows only so many at one address: one more is told so
+/// and can ask again.
+#[test]
+fn an_address_holds_a_few_connections_and_no_more() {
     use crate::congestion::PathKick;
     let replies = ReplyPorts::new(Duration::from_secs(60), 16);
-    let (moving, taken) = (addr("198.51.100.7:4000"), addr("203.0.113.5:6000"));
-    let (mover, victim) = (Arc::new(PathKick::default()), Arc::new(PathKick::default()));
-    replies.watch(moving, &mover);
-    replies.watch(taken, &victim);
-    assert!(!replies.claim(taken, &mover));
-    replies.heard_at(taken, 1, 1);
-    assert!(victim.open() && !mover.open());
+    let address = addr("198.51.100.7:4000");
+    let mut kicks: Vec<_> = (0..PATHS_PER_ADDRESS)
+        .map(|_| Arc::new(PathKick::default()))
+        .collect();
+    for kick in &kicks {
+        assert!(replies.claim(address, kick));
+    }
+    let late = Arc::new(PathKick::default());
+    assert!(!replies.claim(address, &late));
+    assert!(!replies.claim(address, &late));
+    assert!(replies.claim(address, &kicks[0]), "known there already");
+    replies.heard_at(address, 1, 1);
+    assert!(kicks.iter().all(|kick| kick.open()) && !late.open());
 
-    // Once that connection ended the address is free.
-    drop(victim);
-    assert!(replies.claim(taken, &mover));
-    assert!(replies.claim(taken, &mover), "its own address already");
-    replies.heard_at(taken, 2, 2);
-    assert!(mover.open());
+    // Releasing what the table does not know changes nothing.
+    replies.release(address, &late);
+    assert_eq!(
+        replies.paths.lock().unwrap()[&address].len(),
+        PATHS_PER_ADDRESS
+    );
+
+    // One of them ended: there is room, also before anything swept the table.
+    kicks.pop();
+    assert!(replies.claim(address, &late));
+    replies.heard_at(address, 2, 2);
+    assert!(late.open());
+    assert_eq!(
+        replies.paths.lock().unwrap()[&address].len(),
+        PATHS_PER_ADDRESS
+    );
+    drop(kicks);
+    assert!(replies.knows(address));
+    drop(late);
+    assert!(!replies.knows(address));
 }
 
 #[test]

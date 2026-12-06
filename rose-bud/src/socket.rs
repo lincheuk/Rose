@@ -285,8 +285,9 @@ impl Wake for PortWaker {
 /// made-up addresses cost no search each.
 pub(crate) struct ReplyPorts {
     map: RwLock<HashMap<SocketAddr, ReplyEntry>>,
-    /// The connections to tell when their client is heard on another socket.
-    paths: Mutex<HashMap<SocketAddr, Weak<PathKick>>>,
+    /// The connections to tell when their client is heard on another socket: for
+    /// each address the connections known there, [`PATHS_PER_ADDRESS`] at most.
+    paths: Mutex<Paths>,
     /// The size at which `paths` is next swept for connections that ended.
     paths_sweep_at: AtomicUsize,
     /// Seconds without a datagram after which an entry may go.
@@ -328,6 +329,15 @@ const EVICTION_SHARE: usize = 16;
 /// The table of connections to kick is not swept for ended ones below this size.
 const PATHS_MIN_SWEEP: usize = 1024;
 
+/// Connections the reply table knows at one address. More than one is rare: a
+/// client that began again from the same socket before its last connection was
+/// given up, an address quinn tries for a connection. The bound is for whoever
+/// holds a user's key and writes one address on many first flights: every
+/// connection known at an address is looked at for every change of socket there.
+const PATHS_PER_ADDRESS: usize = 4;
+
+type Paths = HashMap<SocketAddr, Vec<Weak<PathKick>>>;
+
 impl ReplyPorts {
     pub(crate) fn new(ttl: Duration, capacity: usize) -> Self {
         Self {
@@ -365,65 +375,72 @@ impl ReplyPorts {
             .map_or(0, |entry| usize::from(entry.index.load(Ordering::Relaxed)))
     }
 
-    /// Has `kick` given whenever the client at `remote` is heard on another socket
-    /// than before, for as long as somebody else holds `kick`.
-    pub(crate) fn watch(&self, remote: SocketAddr, kick: &Arc<PathKick>) {
+    /// The client of the connection that `kick` belongs to is at `remote`: has
+    /// `kick` given whenever a client at that address is heard on another socket
+    /// than before, for as long as somebody else holds `kick`. Returns whether the
+    /// table knows the connection there now.
+    ///
+    /// Several connections can be known at one address, and none of them costs
+    /// another its place: a connection that begins where another one lives (the
+    /// same client again, before the server gave the first one up; or a first
+    /// flight of somebody with a user's key and that address written on it), and a
+    /// connection that quinn moved there before it has verified the address. The
+    /// table does not know the connection only when [`PATHS_PER_ADDRESS`] others
+    /// live at the address; it is worth asking again then.
+    pub(crate) fn claim(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
         let mut paths = self.paths.lock().unwrap();
         if paths.len() >= self.paths_sweep_at.load(Ordering::Relaxed) {
-            paths.retain(|_, kick| kick.strong_count() > 0);
+            paths.retain(|_, known| {
+                known.retain(|kick| kick.strong_count() > 0);
+                !known.is_empty()
+            });
             // Twice what is left: a table that stays near one size is not swept for
             // every connection.
             self.paths_sweep_at
                 .store((paths.len() * 2).max(PATHS_MIN_SWEEP), Ordering::Relaxed);
         }
-        paths.insert(Self::key(remote), Arc::downgrade(kick));
-    }
-
-    /// The client of the connection that `kick` belongs to is at `remote` now.
-    /// Returns whether the table knows that connection there.
-    ///
-    /// It does not when another connection is known at `remote`. quinn changes to
-    /// an address before it has verified it, so that `remote` may be an address
-    /// somebody wrote on a recorded datagram of this client: it must not cost the
-    /// client that is really there its place. (Of two connections that begin at one
-    /// address, [`ReplyPorts::watch`] knows the later one.)
-    pub(crate) fn claim(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
-        let remote = Self::key(remote);
-        let mut paths = self.paths.lock().unwrap();
-        match paths.get(&remote) {
-            Some(known) if std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)) => true,
-            Some(known) if known.strong_count() > 0 => false,
-            _ => {
-                paths.insert(remote, Arc::downgrade(kick));
-                true
-            }
+        let known = paths.entry(Self::key(remote)).or_default();
+        if known
+            .iter()
+            .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
+        {
+            return true;
         }
+        known.retain(|kick| kick.strong_count() > 0);
+        if known.len() >= PATHS_PER_ADDRESS {
+            return false;
+        }
+        known.push(Arc::downgrade(kick));
+        true
     }
 
     /// The client of the connection that `kick` belongs to is no longer at
-    /// `remote`. Another connection may be known there since: that one stays.
+    /// `remote`.
     pub(crate) fn release(&self, remote: SocketAddr, kick: &Arc<PathKick>) {
         let remote = Self::key(remote);
         let mut paths = self.paths.lock().unwrap();
-        if paths
-            .get(&remote)
-            .is_some_and(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
-        {
-            paths.remove(&remote);
+        if let Some(known) = paths.get_mut(&remote) {
+            known.retain(|known| !std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)));
+            if known.is_empty() {
+                paths.remove(&remote);
+            }
         }
     }
 
-    /// The client at `key` changed socket.
+    /// A client at `key` changed socket: every connection known there is kicked.
     fn moved(&self, key: SocketAddr) {
         let mut paths = self.paths.lock().unwrap();
-        match paths.get(&key).map(Weak::upgrade) {
-            Some(Some(kick)) => {
-                kick.kick();
-            }
-            Some(None) => {
+        if let Some(known) = paths.get_mut(&key) {
+            known.retain(|kick| match kick.upgrade() {
+                Some(kick) => {
+                    kick.kick();
+                    true
+                }
+                None => false,
+            });
+            if known.is_empty() {
                 paths.remove(&key);
             }
-            None => {}
         }
     }
 
@@ -526,8 +543,10 @@ impl ReplyPorts {
     }
 
     /// Whether a connection is known at `key`.
-    fn connected(paths: &HashMap<SocketAddr, Weak<PathKick>>, key: &SocketAddr) -> bool {
-        paths.get(key).is_some_and(|kick| kick.strong_count() > 0)
+    fn connected(paths: &Paths, key: &SocketAddr) -> bool {
+        paths
+            .get(key)
+            .is_some_and(|known| known.iter().any(|kick| kick.strong_count() > 0))
     }
 
     /// A full table and the new address `key`: returns whether the address gets an
@@ -569,6 +588,10 @@ impl ReplyPorts {
             .filter(|(key, _)| !Self::connected(&paths, key))
             .map(|(key, entry)| (entry.seen.load(Ordering::Relaxed), *key))
             .collect();
+        // Nothing goes when the sweep made room. A share goes also when the
+        // addresses with a connection fill the table by themselves and the new
+        // address is refused all the same: the size bounds the entries of
+        // addresses without a connection, and there is no room for any then.
         let count = if map.len() < self.capacity {
             0
         } else {
