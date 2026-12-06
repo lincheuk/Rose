@@ -707,13 +707,21 @@ than the amplification limit of section 8 allows.
   the address of its first flight or at one that lasted: a first flight with a
   client's address written on it begins a connection, but the handshake of that
   connection does not complete at an address that is not the sender's. So
-  somebody with a user's key holds a place against a new connection of a client
-  only until that connection's handshake completed. Until then, and against
-  whoever completes handshakes from that very address and port, the new
-  connection is not known: it is not answered at once when its client changes
-  port and has what QUIC does about a path that stopped answering, while the
-  entry of its address is kept all the same and a connection the table knew
-  before is not touched. When the connected clients fill the table by
+  first flights alone hold a place against a new connection of a client only
+  until that connection's handshake completed. Somebody with a user's key can do
+  more: complete handshakes from an address of his own and then write the
+  client's address on datagrams of those connections, which the library takes
+  for a change of address and tries; a connection whose handshake completed is
+  not displaced, and the library gives the address up only three probe timeouts
+  later, a time the sender stretches with the `max_ack_delay` he declares (past
+  the 30 seconds after which the address counts as his connection's own). Four
+  such connections keep a new connection of the client from being known at that
+  address for as long as their owner goes on. What that costs is bounded all the
+  same: it takes a new connection from the very address and port of the places
+  taken; that connection is not answered at once when its client changes port
+  and has what QUIC does about a path that stopped answering, while the entry
+  of its address is kept and a connection the table knew before is not touched.
+  When the connected clients fill the table by
   themselves, entries of addresses without a connection still go by sixteenths,
   although the address that asked gets none. The first datagram from a new
   address of a client arrives before the library has seen it: when the table is full of connected clients it gets no

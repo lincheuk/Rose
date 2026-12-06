@@ -691,6 +691,7 @@ impl<D: Dialer + 'static> BudServer<D> {
             total.reply_ports += stats.reply_ports;
             total.reply_ports_evicted += stats.reply_ports_evicted;
             total.reply_ports_refused += stats.reply_ports_refused;
+            total.address_looks += stats.address_looks;
         }
         total
     }

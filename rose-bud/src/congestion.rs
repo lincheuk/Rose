@@ -909,7 +909,8 @@ struct Witnessed {
 /// for good (the sign of the new path is given there as well); and when the
 /// timer of a path validation fires (`Timer::PathValidation`: `self.path = prev`),
 /// which is the one that matters: the peer is at the address before again, and no
-/// controller is made or cloned for that.
+/// controller is made or cloned for that. A path that was verified drops nothing:
+/// quinn keeps the path before it (`prev_path`) until the next change of address.
 struct PathSign {
     kick: Arc<PathKick>,
     /// This controller is a clone that was not asked for its window yet. quinn

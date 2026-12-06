@@ -309,6 +309,8 @@ pub(crate) struct ReplyPorts {
     searched: AtomicU32,
     /// Searches of a full table.
     searches: AtomicU64,
+    /// Looks at the address of a connection's client, by whoever follows it.
+    looks: AtomicU64,
     started: Instant,
 }
 
@@ -367,6 +369,7 @@ impl ReplyPorts {
             spare: AtomicUsize::new(0),
             searched: AtomicU32::new(0),
             searches: AtomicU64::new(0),
+            looks: AtomicU64::new(0),
             started: Instant::now(),
         }
     }
@@ -684,9 +687,26 @@ impl ReplyPorts {
         self.evicted.load(Ordering::Relaxed)
     }
 
+    /// Whoever follows a connection looked at its client's address.
+    pub(crate) fn looked(&self) {
+        self.looks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How often that happened.
+    pub(crate) fn looks(&self) -> u64 {
+        self.looks.load(Ordering::Relaxed)
+    }
+
     /// Datagrams from addresses without a connection that got no entry.
     pub(crate) fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
+    }
+
+    /// The connections known at `remote`.
+    #[cfg(test)]
+    pub(crate) fn paths_at(&self, remote: SocketAddr) -> Vec<Weak<PathKick>> {
+        let paths = self.paths.lock().unwrap();
+        paths.get(&Self::key(remote)).cloned().unwrap_or_default()
     }
 
     /// Whether a connection is known at `remote`.

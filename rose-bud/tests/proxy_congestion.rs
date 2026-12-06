@@ -1341,6 +1341,61 @@ async fn udp_is_not_starved_under_a_brutal_download() {
     assert!(paces(&connection));
 }
 
+/// A server on several ports follows the address of each client, and is told to look
+/// at it by the connection's congestion controllers: one that is made or cloned for
+/// a path, one of a path that is dropped. The datagram budget of a Brutal connection
+/// asks quinn for a copy of the controller every 50 ms and drops it; that, and
+/// whatever else a connection does while its client stays where it is, must not
+/// count as either. (It did once: twenty looks per second and connection.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_stays_where_it_is_costs_no_looks_at_its_address() {
+    let _quiet = quiet().await;
+    let server =
+        ProxyServer::start_ports(2, |config| config.congestion = CongestionControl::Brutal).await;
+    let echo = UdpEcho::start().await;
+    let client = connected(brutal_client(server.client_config(), 300_000, 300_000)).await;
+    let connection = server.connection(0).await;
+    let _loads = (Load::upload(&client).await, Load::download(&client).await);
+    let (sender, mut receiver) = client.udp_session().split();
+    let destination = echo.destination();
+    let exchange = |payload: [u8; 100]| {
+        let (sender, destination) = (&sender, &destination);
+        async move {
+            sender
+                .send_to(&payload, destination)
+                .await
+                .expect("send_to");
+        }
+    };
+    // The handshake and the first datagrams in both directions are behind it.
+    exchange([0; 100]).await;
+    within("echo", receiver.recv_from()).await.expect("echo");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = server.listener.stats().address_looks;
+    assert!(before <= 4, "{before} looks for one handshake");
+
+    // Three seconds of both loads and relayed UDP. The budget only asks when a
+    // datagram finds another one waiting, hence several at once: their answers
+    // reach the server together, behind a download that fills the pacer.
+    for sequence in 0..150u8 {
+        for _ in 0..6 {
+            exchange([sequence; 100]).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut echoed = 0;
+    while tokio::time::timeout(Duration::from_millis(300), receiver.recv_from())
+        .await
+        .is_ok_and(|datagram| datagram.is_some())
+    {
+        echoed += 1;
+    }
+    assert!(echoed > 300, "{echoed} of 900 came back");
+    assert!(paces(&connection));
+    assert_eq!(brutal_target(&connection), Some(300_000));
+    assert_eq!(server.listener.stats().address_looks, before);
+}
+
 /// Pacing rests on the connection driver collecting each wake-up the controller asks
 /// for. A controller that finds them uncollected stops pacing for good; no connection
 /// of this crate may ever get there.

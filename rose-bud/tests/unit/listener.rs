@@ -435,6 +435,49 @@ async fn a_connection_that_lost_its_place_asks_again() {
     assert_eq!(client.follow(first), Follow::Same);
 }
 
+/// A connection that nobody follows (taken from the listener directly) has its
+/// place from the moment its handshake completed, also when it found none at its
+/// first flight or lost it since.
+#[tokio::test]
+async fn a_completed_handshake_asks_for_its_place_by_itself() {
+    use crate::congestion::PathKick;
+    use crate::socket::{BudSocket, ReplyPorts, SocketCounters};
+    let f = fixture();
+    let sockets = (0..2)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let socket = BudSocket::listening(
+        sockets,
+        ReplyPorts::new(Duration::from_secs(60), 16),
+        Mask::new(f.shared.deployment.mask_key()),
+        f.shared.clone(),
+        Arc::new(SocketCounters::default()),
+    )
+    .unwrap();
+    let replies = socket.replies().unwrap();
+    let remote = SocketAddr::from(([198, 51, 100, 7], 4000));
+    let begun: Vec<_> = (0..4).map(|_| Arc::new(PathKick::default())).collect();
+    for kick in &begun {
+        assert!(replies.claim(remote, kick));
+    }
+    let places = |kick: &Arc<PathKick>| {
+        replies
+            .paths_at(remote)
+            .iter()
+            .filter(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
+            .count()
+    };
+    let client = Arc::new(PathKick::default());
+    assert!(!replies.claim(remote, &client));
+    assert_eq!(places(&client), 0);
+    confirm_path(&client, &socket, remote);
+    assert!(client.confirmed());
+    assert_eq!(places(&client), 1);
+    assert_eq!(begun.iter().map(places).sum::<usize>(), 3);
+    replies.heard_at(remote, 1, 1);
+    assert!(client.open());
+}
+
 #[test]
 fn replay_under_another_connection_id() {
     let f = fixture();
