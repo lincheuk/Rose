@@ -13,7 +13,10 @@
 //! pauses by its own wake-ups and takes them, less what a bucket makes up for, out
 //! of the time a lower bound is asked of ([`Wire::share`]). The bounds themselves are
 //! what they would be on a machine that never pauses, and on such a machine nothing
-//! is taken out.
+//! is taken out. A watch cannot tell a machine that ran something else from a
+//! process that was too busy to wake it, which is what these tests are there to
+//! find; so no more than [`TAKEN_AT_MOST`] of the time is taken out, and a
+//! measurement that would need more fails.
 //!
 //! A lower bound does need a machine that can send at the rate at all. The rates are
 //! therefore a fraction of what one core carries in an unoptimised build, and the tests
@@ -285,10 +288,14 @@ fn burst(rate: f64) -> f64 {
 const TICK: Duration = Duration::from_millis(5);
 
 /// A task that is woken this much later than it asked for was not kept by the
-/// coarseness of the timer, a millisecond or two, but by a machine that ran
-/// something else: another process on the only core, or nothing of this machine
-/// at all (a virtual one).
-const PAUSE: Duration = Duration::from_millis(10);
+/// coarseness of the timer (a millisecond or two; 15.6 ms where Windows runs its
+/// default tick) but by a machine that ran something else: another process on the
+/// only core, or nothing of this machine at all (a virtual one).
+const PAUSE: Duration = Duration::from_millis(20);
+
+/// The share of the time watched that may be taken out for pauses. Above it the
+/// machine, or this process on it, was too busy for a lower bound to say anything.
+const TAKEN_AT_MOST: f64 = 0.15;
 
 /// The share of its target a sender with data waiting is to hold.
 const HOLDS: f64 = 0.97;
@@ -304,8 +311,8 @@ struct Wire {
     lost: u64,
     /// The times, in seconds, for which the machine did not run this process although
     /// it had work, at most: what the watch itself was woken late by, each time that
-    /// was [`PAUSE`] or more, and a [`TICK`] on top for the part of the pause before
-    /// the wake-up was due.
+    /// was [`PAUSE`] or more, and the time it had asked to sleep on top, for the part
+    /// of the pause before the wake-up was due.
     pauses: Vec<f64>,
 }
 
@@ -324,7 +331,7 @@ impl Wire {
             tokio::time::sleep(nap).await;
             let late = asked.elapsed().saturating_sub(nap);
             if late >= PAUSE {
-                pauses.push((late + TICK).as_secs_f64());
+                pauses.push((late + nap).as_secs_f64());
             }
         }
         let after = connection.stats();
@@ -336,24 +343,40 @@ impl Wire {
         }
     }
 
-    /// The time, in seconds, a pacer at `rate` had for sending: the time watched
-    /// without what the machine took from the process. A pacer makes up for a pause
-    /// with what its bucket holds and for no more, so that much of every pause is
-    /// left in.
-    fn given(&self, rate: f64) -> f64 {
+    /// The time, in seconds, the machine took from a pacer at `rate`. A pacer makes
+    /// up for a pause with what its bucket holds and for no more, so that much of
+    /// every pause is not counted.
+    fn taken(&self, rate: f64) -> f64 {
         let bucket = burst(rate) / rate;
-        let taken: f64 = self
-            .pauses
+        self.pauses
             .iter()
             .map(|pause| (pause - bucket).max(0.0))
-            .sum();
+            .sum()
+    }
+
+    /// The time, in seconds, a pacer at `rate` had for sending: the time watched
+    /// without what the machine took from the process.
+    ///
+    /// Fails when that is more than [`TAKEN_AT_MOST`] of the time: there is no
+    /// telling then what the sender would have held.
+    fn given(&self, rate: f64) -> f64 {
+        let taken = self.taken(rate);
+        assert!(
+            taken <= TAKEN_AT_MOST * self.seconds,
+            "this process was not run for {:.0} ms of {:.0} ms (late wake-ups in ms: \
+             {}): the machine was too busy, or the process is, for a rate to be measured",
+            taken * 1000.0,
+            self.seconds * 1000.0,
+            self.paused()
+        );
         self.seconds - taken
     }
 
     /// What the connection sent of what `target` bytes per second come to in the
     /// time it had for sending. This is what a lower bound is asked of: a sender
     /// cannot hold a rate while its machine does not run it, and what it sends less
-    /// then is the machine's doing. An upper bound is asked of the time itself.
+    /// then is the machine's doing. An upper bound is asked of the time itself
+    /// ([`Wire::rate`]).
     fn share(&self, target: u64) -> f64 {
         self.bytes as f64 / (target as f64 * self.given(target as f64))
     }
@@ -1069,16 +1092,18 @@ async fn brutal_compensates_loss_by_the_ack_rate() {
     // The fraction is taken over the last five seconds.
     tokio::time::sleep(Duration::from_secs(6)).await;
     let wire = Wire::watch(&connection, Duration::from_secs(3)).await;
-    let ratio = wire.share(TARGET);
+    let (ratio, raw) = (wire.share(TARGET), wire.rate() / TARGET as f64);
     let line = relay.down();
     println!(
-        "brutal at 2 % loss: on the wire {:.0} B/s, {ratio:.4} of the target in the time \
-         it had (pauses of the machine in ms: {}), {line:?}",
+        "brutal at 2 % loss: on the wire {:.0} B/s ({raw:.4} of the target), {ratio:.4} of \
+         the target in the time it had (pauses of the machine in ms: {}), {line:?}",
         wire.rate(),
         wire.paused()
     );
-    // 1 / 0.98 is 1.0204.
-    assert!((0.99..=1.04).contains(&ratio), "{ratio:.4} of the target");
+    // 1 / 0.98 is 1.0204. The lower bound is asked of the time the sender had, the
+    // upper one of the time itself.
+    assert!(ratio >= 0.99, "{ratio:.4} of the target");
+    assert!(raw <= 1.04, "{raw:.4} of the target");
     // Whatever the path loses, never more than a quarter on top.
     wire.assert_at_most("brutal at 2 % loss", TARGET as f64 / 0.8);
     assert!(line.random_drops > 0);
@@ -1316,8 +1341,8 @@ async fn bbr_download_next_to_a_paced_upload() {
     assert!(paces(&upward));
 }
 
-/// A connection is closed with a packet that waits for the pacer like data does, and
-/// the pacer's timer has to send it on its way.
+/// A connection is closed in the middle of an upload, while the pacer holds
+/// everything back: the packet that says so does not wait for the pacer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_a_paced_connection_reaches_the_peer() {
     let _quiet = quiet().await;
@@ -1346,10 +1371,118 @@ async fn closing_a_paced_connection_reaches_the_peer() {
         matches!(reason, quinn::ConnectionError::ApplicationClosed(_)),
         "{reason:?}"
     );
-    // One packet time and the way there are 32 ms. The bound is far above that on
-    // purpose: what it has to tell apart is a close that waits for the pacer from one
-    // that only the idle timeout, three minutes, would bring to the server's notice.
+    // The way there is 10 ms. The bound is far above that on purpose: what it has
+    // to tell apart is a close that was sent from one that only the idle timeout,
+    // three minutes, would bring to the server's notice.
     assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
+/// Waits until `connection` has all but stopped sending although it has data: what
+/// it has in flight fills its window, and nothing is acknowledged any more. What
+/// still leaves are the probes of its timer, a packet or two at a time.
+async fn window_full(connection: &quinn::Connection) {
+    within("a full window", async {
+        loop {
+            let before = connection.stats().udp_tx.datagrams;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if connection.stats().udp_tx.datagrams - before <= 4 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// The packet that closes a connection is not subject to congestion control (RFC 9002
+/// section 7). The library asks the window for it all the same while data waits, and
+/// a connection that is closed takes no acknowledgements any more: with a full window
+/// the peer was never told, and kept its end until its idle timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_leaves_past_a_full_window() {
+    let _quiet = quiet().await;
+    for control in [
+        CongestionControl::Cubic,
+        CongestionControl::Bbr,
+        CongestionControl::Brutal,
+    ] {
+        let server = ProxyServer::start_with(|config| config.congestion = control).await;
+        let relay = DelayRelay::start(server.addr, Duration::from_millis(10)).await;
+        let config = server.client_config_via(relay.addr);
+        let config = match control {
+            CongestionControl::Brutal => brutal_client(config, 250_000, 0),
+            other => config.with_congestion(other),
+        };
+        let client = connected(config).await;
+        let (downward, upward) = (
+            server.connection(0).await,
+            client.connection().expect("connection"),
+        );
+        let _upload = Load::upload(&client).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // From here on the client hears nothing; what it sends still arrives.
+        relay.cut(Dir::ToClient);
+        window_full(&upward).await;
+        let closing = Instant::now();
+        client.close();
+        let reason = tokio::time::timeout(Duration::from_secs(5), downward.closed())
+            .await
+            .unwrap_or_else(|_| panic!("{control}: the close did not arrive"));
+        let took = closing.elapsed();
+        println!("{control}: close of a client with a full window seen after {took:?}");
+        assert!(
+            matches!(reason, quinn::ConnectionError::ApplicationClosed(_)),
+            "{control}: {reason:?}"
+        );
+        assert!(took < Duration::from_secs(1), "{control}: {took:?}");
+    }
+}
+
+/// The same for a server that is shut down: every client is told, also those whose
+/// connection had a full window. A connection with a controller of its own (a
+/// declared rate, a server on several ports) is one of them like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_listener_reaches_clients_past_full_windows() {
+    let _quiet = quiet().await;
+    for (control, ports, declared) in [
+        (CongestionControl::Bbr, 1, 0),
+        (CongestionControl::Brutal, 1, 250_000),
+        (CongestionControl::Bbr, 2, 0),
+    ] {
+        let what = format!("{control} on {ports} port(s)");
+        let server = ProxyServer::start_ports(ports, |config| config.congestion = control).await;
+        let relay = DelayRelay::start(server.addr, Duration::from_millis(10)).await;
+        let config = server.client_config_via(relay.addr);
+        let config = match declared {
+            0 => config.with_congestion(CongestionControl::Bbr),
+            rate => brutal_client(config, rate, rate),
+        };
+        let client = connected(config).await;
+        let (downward, upward) = (
+            server.connection(0).await,
+            client.connection().expect("connection"),
+        );
+        assert_eq!(controller_kind(&downward), Some(control));
+        let _download = Load::download(&client).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // From here on the server hears nothing; what it sends still arrives.
+        relay.cut(Dir::ToServer);
+        window_full(&downward).await;
+        let closing = Instant::now();
+        server.listener.close(7u32.into(), b"shutdown");
+        let reason = tokio::time::timeout(Duration::from_secs(5), upward.closed())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the close did not arrive"));
+        let took = closing.elapsed();
+        println!("{what}: close of a server with a full window seen after {took:?}");
+        match reason {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, 7u32.into(), "{what}");
+                assert_eq!(&close.reason[..], b"shutdown", "{what}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(took < Duration::from_secs(1), "{what}: {took:?}");
+    }
 }
 
 /// UDP packets relayed next to a paced download wait for the pacer like everything

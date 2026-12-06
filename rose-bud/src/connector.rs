@@ -1,7 +1,7 @@
 //! The Bud client: one UDP socket and one QUIC connection per [`BudConnector::connect`].
 
 use crate::config::{BUD_VERSION, BudTransport, MAX_CLIENT_HELLO};
-use crate::congestion::AckWitness;
+use crate::congestion::{AckWitness, ClosePass};
 use crate::crypto;
 use crate::flight::INITIAL_DCID_LEN;
 use crate::hop::{Hop, HopConfig, HopMemory, HopShared, HopStats, random_below};
@@ -12,7 +12,7 @@ use crate::session::{ClientCrypto, ClientOutcome, ResetKey};
 use crate::socket::{Admission, BudSocket, SocketCounters};
 use crate::wire::{FIXED_BIT, LongHeader, LongType};
 use crate::{Error, Result};
-use quinn::{AsyncTimer, AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
+use quinn::{AsyncTimer, AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime, VarInt};
 use quinn_proto::{ConnectionId, RandomConnectionIdGenerator};
 use std::fmt;
 use std::future::Future;
@@ -305,6 +305,9 @@ impl BudConnector {
                 shared.clone(),
             ));
         }
+        // And they let the packet that closes the connection past a full window.
+        let pass = Arc::new(ClosePass::default());
+        transport.congestion = Some(pass.wrap(transport.congestion.take()));
         let transport = Arc::new(transport.build()?);
 
         let closed = Arc::new(AtomicBool::new(false));
@@ -375,6 +378,7 @@ impl BudConnector {
             closed,
             handshake_timeout: config.handshake_timeout,
             hop: hop_shared,
+            pass,
         })
     }
 }
@@ -389,6 +393,7 @@ pub struct BudConnecting {
     closed: Arc<AtomicBool>,
     handshake_timeout: Duration,
     hop: Option<Arc<HopShared>>,
+    pass: Arc<ClosePass>,
 }
 
 impl BudConnecting {
@@ -403,6 +408,16 @@ impl BudConnecting {
     /// The hopping state of a client with a port set.
     pub(crate) fn hop(&self) -> Option<&Arc<HopShared>> {
         self.hop.as_ref()
+    }
+
+    /// What the connection is to be closed through.
+    pub(crate) fn pass(&self) -> &Arc<ClosePass> {
+        &self.pass
+    }
+
+    /// Closes the connection. See [`BudConnection::close`].
+    pub fn close(&self, error_code: VarInt, reason: &[u8]) {
+        self.pass.close(&self.connection, error_code, reason);
     }
 
     /// What the handshake has brought so far.
@@ -431,6 +446,7 @@ impl BudConnecting {
             closed,
             handshake_timeout,
             hop,
+            pass,
         } = self;
         drop(gate);
         let accepted = match tokio::time::timeout(handshake_timeout, established).await {
@@ -438,7 +454,7 @@ impl BudConnecting {
             Err(_) => {
                 // Nothing the server might still send is of use.
                 closed.store(true, Ordering::Release);
-                connection.close(0u32.into(), b"");
+                pass.close(&connection, 0u32.into(), b"");
                 return Err(Error::HandshakeTimeout);
             }
         };
@@ -452,6 +468,7 @@ impl BudConnecting {
             zero_rtt_accepted: accepted,
             endpoint,
             hop,
+            pass,
         })
     }
 }
@@ -475,12 +492,24 @@ pub struct BudConnection {
     pub zero_rtt_accepted: bool,
     endpoint: Endpoint,
     hop: Option<Arc<HopShared>>,
+    pass: Arc<ClosePass>,
 }
 
 impl BudConnection {
     /// The client endpoint that owns this connection's UDP socket.
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// Closes the connection and tells the server, whatever the congestion window
+    /// says.
+    ///
+    /// `quinn::Connection::close` on [`BudConnection::connection`] does not send its
+    /// packet while data waits behind a full window, and neither does dropping the
+    /// last handle of the connection: the server then keeps its end until its idle
+    /// timeout (section 12 of `PROTOCOL.md`).
+    pub fn close(&self, error_code: VarInt, reason: &[u8]) {
+        self.pass.close(&self.connection, error_code, reason);
     }
 
     /// Counters of the port hopping, for a client with a port set.

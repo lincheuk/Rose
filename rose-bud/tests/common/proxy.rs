@@ -2,7 +2,7 @@
 //! that records what it is asked to do, TCP and UDP targets, a relay that adds delay
 //! and one that behaves like a line with a bottleneck.
 
-use super::within;
+use super::{Dir, within};
 use blake2::{Blake2s256, Digest};
 use rose_bud::rose_core::{
     Address, BoxFuture, DefaultDialer, Destination, Dialer, Endpoint, SessionContext, TrafficHook,
@@ -13,7 +13,7 @@ use rose_bud::{
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -597,6 +597,8 @@ impl Drop for UdpEcho {
 /// time in each direction, to give loopback a round-trip time.
 pub struct DelayRelay {
     pub addr: SocketAddr,
+    /// Whether datagrams towards the server, and towards the client, are dropped.
+    cut: [Arc<AtomicBool>; 2],
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -606,26 +608,32 @@ impl DelayRelay {
         let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind relay"));
         let addr = front.local_addr().unwrap();
         let client = Arc::new(Mutex::new(None::<SocketAddr>));
+        let cut = [
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        ];
         let (up_tx, mut up_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
         let (down_tx, mut down_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
         let mut tasks = Vec::new();
         // Readers stamp each datagram with its delivery time.
         tasks.push(tokio::spawn({
-            let (front, client) = (front.clone(), client.clone());
+            let (front, client, cut) = (front.clone(), client.clone(), cut[0].clone());
             async move {
                 let mut buffer = vec![0u8; 65_535];
                 while let Ok((len, from)) = front.recv_from(&mut buffer).await {
                     *client.lock().unwrap() = Some(from);
-                    let _ = up_tx.send((Instant::now() + one_way, buffer[..len].to_vec()));
+                    if !cut.load(Ordering::Relaxed) {
+                        let _ = up_tx.send((Instant::now() + one_way, buffer[..len].to_vec()));
+                    }
                 }
             }
         }));
         tasks.push(tokio::spawn({
-            let back = back.clone();
+            let (back, cut) = (back.clone(), cut[1].clone());
             async move {
                 let mut buffer = vec![0u8; 65_535];
                 while let Ok((len, from)) = back.recv_from(&mut buffer).await {
-                    if from == server {
+                    if from == server && !cut.load(Ordering::Relaxed) {
                         let _ = down_tx.send((Instant::now() + one_way, buffer[..len].to_vec()));
                     }
                 }
@@ -647,7 +655,17 @@ impl DelayRelay {
                 }
             }
         }));
-        Self { addr, tasks }
+        Self { addr, cut, tasks }
+    }
+
+    /// Drops every datagram of one direction from now on: the side that sends the
+    /// other way gets no acknowledgement any more, and hears nothing else either.
+    pub fn cut(&self, dir: Dir) {
+        let index = match dir {
+            Dir::ToServer => 0,
+            Dir::ToClient => 1,
+        };
+        self.cut[index].store(true, Ordering::Relaxed);
     }
 }
 

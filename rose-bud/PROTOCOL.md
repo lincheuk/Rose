@@ -1028,6 +1028,24 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   given, also with a flight sent again from another address when it dropped the first
   one without a trace, which it does while as many attempts wait to be accepted as it
   holds (`max_incoming`).
+* A packet that carries nothing but a CONNECTION_CLOSE is not subject to congestion
+  control (RFC 9002 section 7). The library asks the congestion window for it all the
+  same while anything else waits to be sent (`Connection::poll_transmit`), and for a
+  connection that is closed it stops every timer but the one that ends it and reads
+  no acknowledgements: closed with a full window, a connection never tells its peer,
+  which keeps its end until its idle timeout. Every controller here therefore reports
+  a window without bound once its connection was closed through this implementation
+  (`ClosePass` in `congestion.rs`): the connection a client closes or gives up
+  (`BudClient::close`, `BudConnection::close`), an attempt whose handshake timed out,
+  and every connection of a listener that is closed (`BudListener::close`, the
+  orderly shutdown of section 5.6). Not covered is one connection that is closed with the
+  library's own `close`, or by dropping its last handle: a server does that to a
+  connection whose handshake was not confirmed in time, and to nothing else. The
+  window is opened after the library has the connection as closed, so that nothing
+  but that packet leaves past it, and closing it a second time is what wakes the
+  library to send; `a_close_leaves_past_a_full_window` and
+  `closing_a_listener_reaches_clients_past_full_windows` in
+  `tests/proxy_congestion.rs` MUST be re-run for every library upgrade.
 
 ## 13. Proxy layer: hello and settings
 

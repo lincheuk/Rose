@@ -2,7 +2,7 @@
 
 use crate::cid::{BudCidGenerator, CidAuthenticator, SERVER_CID_LEN};
 use crate::config::{BUD_VERSION, BudTransport, MAX_SERVER_SETTINGS, has_empty_initial_source_cid};
-use crate::congestion::{AckWitness, PathKick};
+use crate::congestion::{AckWitness, ClosePass, PathKick};
 use crate::crypto;
 use crate::flight::{Flight, INITIAL_DCID_LEN, ReplayCache, Seen, Verified};
 use crate::keys::{Deployment, ServerKeys, UID_LEN, UserKey};
@@ -581,6 +581,9 @@ pub struct BudListener {
     incoming: Mutex<mpsc::Receiver<BudIncoming>>,
     accept_task: JoinHandle<()>,
     local_addr: SocketAddr,
+    /// What [`BudListener::close`] closes the connections through. Dropping the
+    /// listener leaves it shut: the connections live on, with their windows.
+    pass: Arc<ClosePass>,
 }
 
 impl BudListener {
@@ -657,7 +660,12 @@ impl BudListener {
                 "replay_cache_capacity and accept_backlog must be non-zero",
             ));
         }
-        let transport = Arc::new(config.transport.build()?);
+        // Every controller of the endpoint lets the packet of [`BudListener::close`]
+        // past a full window.
+        let pass = Arc::new(ClosePass::default());
+        let mut transport = config.transport.clone();
+        transport.congestion = Some(pass.wrap(transport.congestion.take()));
+        let transport = Arc::new(transport.build()?);
         let users = build_user_table(config.users)?;
         let deployment = Deployment::new(&config.keys.public_key());
         let mask = Mask::new(deployment.mask_key());
@@ -727,6 +735,7 @@ impl BudListener {
                 transport: config.transport.clone(),
                 base: server_config,
                 socket: several_ports.then(|| socket.clone()),
+                pass: pass.clone(),
             });
         let accept_task = tokio::spawn(accept_loop(
             endpoint.clone(),
@@ -743,6 +752,7 @@ impl BudListener {
             incoming: Mutex::new(receiver),
             accept_task,
             local_addr,
+            pass,
         })
     }
 
@@ -799,11 +809,16 @@ impl BudListener {
 
     /// Closes every connection and stops accepting new ones. From here on the socket
     /// only serves the connections that are closing down.
+    ///
+    /// Every client is told, whatever the congestion window of its connection says.
+    /// That is not so for one connection closed by `quinn::Connection::close`, or by
+    /// dropping its last handle, while data waits behind a full window: its client
+    /// then keeps its end until its idle timeout (section 12 of `PROTOCOL.md`).
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         // Order matters: first stop feeding quinn connection attempts, then close it.
         self.shared.closed.store(true, Ordering::Release);
         self.accept_task.abort();
-        self.endpoint.close(error_code, reason);
+        self.pass.close_endpoint(&self.endpoint, error_code, reason);
     }
 }
 
@@ -831,6 +846,8 @@ struct PerConnection {
     base: quinn::ServerConfig,
     /// The sockets of a listener on several ports.
     socket: Option<Arc<BudSocket>>,
+    /// The listener's, for the controllers built here as for all others.
+    pass: Arc<ClosePass>,
 }
 
 impl PerConnection {
@@ -870,7 +887,7 @@ impl PerConnection {
                 known,
             }
         });
-        transport.congestion = factory;
+        transport.congestion = Some(self.pass.wrap(factory));
         // The listener's transport was validated when it was bound; only the controller
         // differs here, so building cannot fail in practice.
         let transport = transport.build().ok()?;

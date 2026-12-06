@@ -3,7 +3,7 @@
 
 use crate::budget::DatagramBudget;
 use crate::congestion::{
-    BrutalFactory, BrutalHandle, CongestionControl, bbr_factory, cubic_factory,
+    BrutalFactory, BrutalHandle, ClosePass, CongestionControl, bbr_factory, cubic_factory,
     is_configurable_rate,
 };
 use crate::connector::{BudConnecting, BudConnection, BudConnector, BudConnectorConfig};
@@ -342,6 +342,9 @@ struct Tunnel {
     silent: AtomicBool,
     /// The end of the connection has been reported.
     lost_reported: AtomicBool,
+    /// What the connection is closed through, so that the server is told also when
+    /// the congestion window is full.
+    pass: Arc<ClosePass>,
 }
 
 impl Tunnel {
@@ -401,7 +404,7 @@ impl Tunnel {
     /// Marks the tunnel as unusable and closes its connection.
     fn kill(&self) {
         self.dead.store(true, Ordering::Release);
-        self.connection.close(0u32.into(), b"");
+        self.pass.close(&self.connection, 0u32.into(), b"");
     }
 
     /// Waits until the handshake completed or failed.
@@ -1097,6 +1100,7 @@ impl Inner {
             outcome: connecting.outcome().clone(),
             silent: AtomicBool::new(false),
             lost_reported: AtomicBool::new(false),
+            pass: connecting.pass().clone(),
             connecting: Mutex::new(Some(connecting)),
         }))
     }

@@ -868,6 +868,66 @@ fn the_ack_witness_is_otherwise_the_wrapped_controller() {
     let _ = take_pacing_wake();
 }
 
+/// The wrapper every connection's controller gets: the wrapped controller in
+/// everything, until the pass is opened for a connection that is closed. Then the
+/// window is without bound, for the controller, its clones and whatever the same
+/// factory builds later, also where the wrapped controller holds everything back
+/// (a Brutal pacer with an empty bucket) and through the wrapper of a port set.
+#[test]
+fn a_close_pass_opens_the_window_of_whatever_it_wraps() {
+    let now = Instant::now();
+    let kicked = || AckWitness::kicked(Some(bbr_factory()), Arc::new(PathKick::default()));
+    for (inner, kind) in [
+        (Some(bbr_factory()), "bbr"),
+        (Some(cubic_factory()), "cubic"),
+        (None, "cubic"),
+        (
+            Some(BrutalFactory::new(MIN_BRUTAL_RATE) as SharedControllerFactory),
+            "brutal",
+        ),
+        (Some(kicked()), "bbr"),
+    ] {
+        let plain = inner.clone().unwrap_or_else(cubic_factory).build(now, MTU);
+        let pass = Arc::new(ClosePass::default());
+        let factory = pass.wrap(inner);
+        let mut controller = factory.clone().build(now, MTU);
+        assert_eq!(controller.window(), plain.window(), "{kind}");
+        assert_eq!(
+            controller.initial_window(),
+            plain.initial_window(),
+            "{kind}"
+        );
+        assert_eq!(builds_brutal(&factory), kind == "brutal");
+        let any = controller.clone_box().into_any();
+        match kind {
+            "bbr" => assert!(any.is::<crate::bbr::Bbr>()),
+            "brutal" => assert!(any.is::<Brutal>()),
+            _ => assert!(any.is::<quinn::congestion::Cubic>()),
+        }
+        // A burst that empties a Brutal bucket; the others just take note.
+        for packet in 0..20 {
+            controller.on_sent(now, u64::from(MTU), packet);
+        }
+        controller.on_end_acks(now, 20 * u64::from(MTU), false, None);
+        controller.on_congestion_event(now, now, false, 0);
+        controller.on_mtu_update(MTU);
+        let _ = controller.metrics();
+        let held = controller.window();
+        assert!(held < u64::MAX, "{kind}");
+        let clone = controller.clone_box();
+        assert_eq!(clone.window(), held, "{kind}");
+
+        pass.open.store(true, Ordering::Release);
+        assert_eq!(controller.window(), u64::MAX, "{kind}");
+        assert_eq!(clone.window(), u64::MAX, "{kind}");
+        assert_eq!(factory.build(now, MTU).window(), u64::MAX, "{kind}");
+        // The pass of another connection is not this one.
+        let other = Arc::new(ClosePass::default()).wrap(None).build(now, MTU);
+        assert!(other.window() < u64::MAX);
+    }
+    let _ = take_pacing_wake();
+}
+
 /// A kick opens the window of a wrapped controller for a few datagrams beyond what is
 /// in flight, whatever the controller says, and not twice in a row.
 #[test]

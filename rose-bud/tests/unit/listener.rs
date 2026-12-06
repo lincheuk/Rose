@@ -189,9 +189,9 @@ fn a_verified_first_flight_begins_a_connection_from_its_address_only() {
 }
 
 /// Until its handshake is over, a first flight is heard at the address it was
-/// verified from and nowhere else: quinn would let a 0-RTT packet move the
-/// connection, and would begin it at the address of a flight sent again if it had
-/// dropped the first one.
+/// verified from and nowhere else. quinn discards what comes from another address
+/// while a handshake runs, but would begin a connection at the address of a flight
+/// sent again if it had dropped the first one; the filter leans on neither.
 #[test]
 fn nothing_of_a_first_flight_is_taken_from_another_address() {
     let f = fixture();

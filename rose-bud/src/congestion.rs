@@ -92,6 +92,7 @@
 //! [`Brutal::pacing_rate`].
 
 use crate::hop::HopShared;
+use quinn::VarInt;
 use quinn::congestion::{Controller, ControllerFactory, CubicConfig};
 use quinn_proto::RttEstimator;
 use std::any::Any;
@@ -1027,6 +1028,168 @@ impl Controller for Witnessed {
 
     /// The wrapped controller, so that code that asks what a connection runs
     /// ([`controller_kind`], the datagram budget) finds it.
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self.inner.into_any()
+    }
+}
+
+/// Lets the packet that closes a connection past a full congestion window.
+///
+/// A packet with nothing but a CONNECTION_CLOSE is not subject to congestion control
+/// (RFC 9002 section 7). quinn-proto 0.11.19 asks the window for it all the same
+/// while anything else waits to be sent (`Connection::poll_transmit`), stops every
+/// timer of a connection that is closed but the one that ends it, and reads no
+/// acknowledgements for it: closed with a full window, a connection never told its
+/// peer, which kept its end until its idle timeout.
+///
+/// The controllers of a connection, or of every connection of a listener, share one
+/// of these and report a window without bound once it is open. It is opened for
+/// connections that are closed already, which send that packet and nothing else,
+/// by closing through it ([`ClosePass::close`], [`ClosePass::close_endpoint`]).
+#[derive(Default)]
+pub(crate) struct ClosePass {
+    open: AtomicBool,
+}
+
+impl ClosePass {
+    /// Wraps `inner`, or quinn's default controller when there is none.
+    pub(crate) fn wrap(
+        self: &Arc<Self>,
+        inner: Option<SharedControllerFactory>,
+    ) -> SharedControllerFactory {
+        Arc::new(PassFactory {
+            inner: inner.unwrap_or_else(cubic_factory),
+            pass: self.clone(),
+        })
+    }
+
+    /// Closes `connection`, whose controllers were built by a factory this wrapped.
+    ///
+    /// The order matters. Closed first, the connection has nothing left to send but
+    /// the packet that says so when the window opens: no data leaves past the window.
+    /// The connection's driver may have looked in between and found the window full,
+    /// and nothing would wake it again; closing a closed connection changes nothing
+    /// and wakes it.
+    pub(crate) fn close(&self, connection: &quinn::Connection, error_code: VarInt, reason: &[u8]) {
+        connection.close(error_code, reason);
+        self.open.store(true, Ordering::Release);
+        connection.close(error_code, reason);
+    }
+
+    /// Closes every connection of `endpoint`, whose controllers were all built by
+    /// factories this wrapped.
+    ///
+    /// An endpoint closes its connections by a message to the driver of each, so the
+    /// window opens for a connection that may not be closed yet: its driver reads the
+    /// message before it sends again, and what a driver that is sending at this very
+    /// moment lets out past the window is the rest of one turn, under thirty
+    /// datagrams. The second call wakes the drivers that found the window full in
+    /// between.
+    pub(crate) fn close_endpoint(
+        &self,
+        endpoint: &quinn::Endpoint,
+        error_code: VarInt,
+        reason: &[u8],
+    ) {
+        endpoint.close(error_code, reason);
+        self.open.store(true, Ordering::Release);
+        endpoint.close(error_code, reason);
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+}
+
+struct PassFactory {
+    inner: SharedControllerFactory,
+    pass: Arc<ClosePass>,
+}
+
+impl ControllerFactory for PassFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Passing {
+            inner: self.inner.clone().build(now, current_mtu),
+            pass: self.pass.clone(),
+        })
+    }
+}
+
+/// The wrapped controller in everything but the window once its [`ClosePass`] is
+/// open.
+struct Passing {
+    inner: Box<dyn Controller>,
+    pass: Arc<ClosePass>,
+}
+
+impl Controller for Passing {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    /// Without bound once the pass is open: quinn then asks neither the window nor
+    /// its own pacer, which is off for a window that large.
+    fn window(&self) -> u64 {
+        if self.pass.is_open() {
+            u64::MAX
+        } else {
+            self.inner.window()
+        }
+    }
+
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        self.inner.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            pass: self.pass.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    /// The wrapped controller, as [`Witnessed`] gives it.
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self.inner.into_any()
     }
