@@ -49,7 +49,9 @@ const REAP_INTERVAL: Duration = Duration::from_secs(10);
 const PATH_LOOK: Duration = Duration::from_secs(1);
 /// and this many times: quinn goes back to the address before when the new one is
 /// not verified within three probe timeouts, which are seconds on a slow path. An
-/// address that is the same at every one of these looks counts as verified.
+/// address that is the same at every one of these looks counts as the client's
+/// own. Where three probe timeouts are longer than these looks (a round trip of
+/// seconds), quinn's return comes after that and is heard all the same.
 const PATH_LOOKS: u32 = 30;
 
 /// Configuration of a [`BudServer`].
@@ -528,15 +530,18 @@ impl<D: Dialer + 'static> BudServer<D> {
         // also when it has nothing more to send (section 15.2 of `PROTOCOL.md`).
         //
         // The reply table knows the client by its address. quinn follows a client
-        // whose address changes without a word to the application; its controller
-        // hears of it (`PathKick::path_changes`), and the table is told here. quinn
-        // changes to an address before it has verified it and comes back without a
-        // word to anybody when the verification fails, three probe timeouts later:
-        // for that the address is looked at again for a while after it changed, and
-        // an address that is still the same after all those looks has lasted. It is
-        // also looked at again for as long as the table could not be told of the
-        // connection, for the others it knows at the client's address; that can be
-        // so from the first flight on.
+        // whose address changes without a word to the application; its controllers
+        // hear of it (`PathKick::path_changes`), and the table is told here. quinn
+        // changes to an address before it has verified it and comes back when the
+        // verification fails, three probe timeouts later; it drops the controller
+        // of the path it leaves then, which is heard here as well. An address
+        // counts as the client's own once it is still the same after a number of
+        // looks, one per second. On a path so slow that quinn takes longer than
+        // those looks to give an address up, the table takes that address for the
+        // client's until quinn comes back, and follows it back then. The address
+        // is also looked at again for as long as the table could not be told of
+        // the connection, for the others it knows at the client's address; that
+        // can be so from the first flight on.
         let moved = path_watch.map(|mut watch| {
             let kick = watch.kick.clone();
             let connection = connection.clone();

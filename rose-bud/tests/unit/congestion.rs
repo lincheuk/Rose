@@ -1001,6 +1001,10 @@ async fn a_kick_wakes_whoever_waits_for_it() {
 /// builds says so at once (the first controller of a connection as well: the
 /// address tells whoever hears it that nothing changed); the clone quinn hands out
 /// for `Connection::congestion_state`, which nobody asks for a window, says nothing.
+///
+/// quinn tells nobody either that it went back to the address before, when the new
+/// one was not verified in time. It drops the path it leaves, and the controller
+/// of a path says so when it is dropped; a clone that was no path does not.
 #[tokio::test]
 async fn a_controller_for_another_path_says_that_the_address_changed() {
     async fn changed(kick: &PathKick) -> bool {
@@ -1032,7 +1036,20 @@ async fn a_controller_for_another_path_says_that_the_address_changed() {
     let _ = other_port.window();
     assert!(!changed(&kick).await);
 
-    let _other_address = factory.build(now, MTU);
+    let other_address = factory.build(now, MTU);
     assert!(changed(&kick).await);
     assert!(!changed(&kick).await);
+
+    // The paths quinn leaves: the one it went back from,
+    drop(other_port);
+    assert!(changed(&kick).await);
+    drop(other_address);
+    assert!(changed(&kick).await);
+    // and not what the datagram budget asked for and dropped,
+    drop(first.clone_box());
+    drop(first.clone_box().into_any());
+    assert!(!changed(&kick).await);
+    // but the wrapped controller of a path, also when somebody took it out.
+    drop(first.into_any());
+    assert!(changed(&kick).await);
 }

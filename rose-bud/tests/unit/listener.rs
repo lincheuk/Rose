@@ -354,6 +354,87 @@ async fn a_connection_the_table_could_not_be_told_of_is_told_later() {
     assert!(replies.knows(second) && !replies.knows(third));
 }
 
+/// At an address with all places taken, a connection whose handshake completed
+/// takes the place of one whose handshake did not. The one that lost its place
+/// hears of it, asks again, and has it back when its own handshake completed.
+#[tokio::test]
+async fn a_connection_that_lost_its_place_asks_again() {
+    use crate::congestion::PathKick;
+    use crate::socket::{BudSocket, ReplyPorts, SocketCounters};
+    let f = fixture();
+    let sockets = (0..2)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let socket = Arc::new(
+        BudSocket::listening(
+            sockets,
+            ReplyPorts::new(Duration::from_secs(60), 16),
+            Mask::new(f.shared.deployment.mask_key()),
+            f.shared.clone(),
+            Arc::new(SocketCounters::default()),
+        )
+        .unwrap(),
+    );
+    let replies = socket.replies().unwrap();
+    let (first, tried) = (
+        SocketAddr::from(([198, 51, 100, 7], 4000)),
+        SocketAddr::from(([198, 51, 100, 7], 4001)),
+    );
+    let watched = |confirmed: bool| {
+        let kick = Arc::new(PathKick::default());
+        if confirmed {
+            kick.confirm();
+        }
+        let known = replies.claim(first, &kick);
+        PathWatch {
+            kick,
+            socket: socket.clone(),
+            stable: first,
+            current: first,
+            known,
+        }
+    };
+    // The client's connection, and three that somebody began with its address and
+    // never completes.
+    let mut client = watched(false);
+    let mut begun: Vec<_> = (0..3).map(|_| watched(false)).collect();
+    assert_eq!(client.follow(first), Follow::Same);
+    // One more of those finds no place, whatever it asks for.
+    let mut fourth = watched(false);
+    assert_eq!(fourth.follow(first), Follow::Held);
+    // A connection that quinn moved here takes nobody's place either.
+    let mut elsewhere = PathWatch {
+        kick: Arc::new(PathKick::default()),
+        socket: socket.clone(),
+        stable: tried,
+        current: tried,
+        known: false,
+    };
+    elsewhere.kick.confirm();
+    assert_eq!(elsewhere.follow(tried), Follow::Same);
+    assert_eq!(elsewhere.follow(first), Follow::Held);
+
+    // Another connection from this address completes its handshake first, and
+    // takes the place of the one that came first: the client's.
+    let mut other = watched(true);
+    assert!(
+        !other.known,
+        "not before it asked for the address it has shown"
+    );
+    assert_eq!(other.follow(first), Follow::Same);
+    assert_eq!(client.follow(first), Follow::Held);
+    // The client's handshake completes: it has its place back, from one of the
+    // connections that never will.
+    client.kick.confirm();
+    assert_eq!(client.follow(first), Follow::Same);
+    let found: Vec<_> = begun.iter_mut().map(|watch| watch.follow(first)).collect();
+    let held = found.iter().filter(|found| **found == Follow::Held).count();
+    assert_eq!((held, found.len()), (1, 3), "{found:?}");
+    assert_eq!(fourth.follow(first), Follow::Held);
+    assert_eq!(other.follow(first), Follow::Same);
+    assert_eq!(client.follow(first), Follow::Same);
+}
+
 #[test]
 fn replay_under_another_connection_id() {
     let f = fixture();

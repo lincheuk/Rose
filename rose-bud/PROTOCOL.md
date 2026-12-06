@@ -686,7 +686,11 @@ than the amplification limit of section 8 allows.
   gives up entries of addresses without a connection, and an address with a
   connection, or one whose datagram is a first flight that passed section 8.1 from
   that address, gets its entry also when nothing could go; the table then holds
-  more entries than its size, by no more than there are connections. For any
+  more entries than its size, by no more than two for each connection (a client
+  whose address changed is known at both for a while) and those of the first
+  flights of the last two seconds: the entry of a first flight is kept like that
+  of a connected client for the second of the flight and the next, since the
+  connection is made a moment after the flight got its entry. For any
   address a full table is searched when a sixteenth of it can go, and otherwise
   once per second at most; a datagram from an address without a connection that
   finds no room is answered from the first port. It knows a client at the address
@@ -698,10 +702,21 @@ than the amplification limit of section 8 allows.
   up; a first flight of somebody who holds a user's key and wrote that address on
   it), and none of them costs another what the table does for it, whichever of
   them ends first; the table knows 4 connections at one address and is told of
-  one more once one of those ended. When the connected clients fill the table by
+  one more once one of those ended. When all 4 places are taken, a connection
+  whose handshake completed takes the place of one whose handshake did not, at
+  the address of its first flight or at one that lasted: a first flight with a
+  client's address written on it begins a connection, but the handshake of that
+  connection does not complete at an address that is not the sender's. So
+  somebody with a user's key holds a place against a new connection of a client
+  only until that connection's handshake completed. Until then, and against
+  whoever completes handshakes from that very address and port, the new
+  connection is not known: it is not answered at once when its client changes
+  port and has what QUIC does about a path that stopped answering, while the
+  entry of its address is kept all the same and a connection the table knew
+  before is not touched. When the connected clients fill the table by
   themselves, entries of addresses without a connection still go by sixteenths,
-  although the address that asked gets none. The first datagram from a new address of a client arrives before the
-  library has seen it: when the table is full of connected clients it gets no
+  although the address that asked gets none. The first datagram from a new
+  address of a client arrives before the library has seen it: when the table is full of connected clients it gets no
   entry, and the library's first answer to the new address leaves from the first
   port; the second datagram gets the entry. A flood of made-up addresses below
   the table's size costs a write to the table for each new address, which the
@@ -967,9 +982,13 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
   asks the clone of a new path for its window at once, and nobody asks the other
   one: the first question for the window is the sign.) The library also goes back
   to the address before, and tells nobody at all, when the new one was not verified
-  within three probe timeouts; so the server looks at the address once per second
-  for 30 seconds after each change, and takes an address that is the same at all of
-  those looks for verified. A listener reads its ports in turn, at
+  within three probe timeouts (`Timer::PathValidation`); it drops the path it
+  leaves then, and with it that path's congestion controller, which is the sign
+  of the return. The server looks at the address once per second for 30 seconds
+  after each change as well, and takes an address that is the same at all of those
+  looks for the client's own; where three probe timeouts are longer than that (a
+  round trip of seconds), it does so too early, and follows the library back when
+  that returns. A listener reads its ports in turn, at
   most 16 batches from one before the next, and reports to the library the smallest
   segmentation limit of its sockets. The tests in `tests/hopping.rs` MUST be re-run
   for every library upgrade.

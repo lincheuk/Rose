@@ -717,6 +717,9 @@ pub(crate) struct PathKick {
     moved: tokio::sync::Notify,
     /// Wakes whoever follows the peer's address (a server on several ports).
     path: tokio::sync::Notify,
+    /// The handshake of the connection completed: its peer answers at the address
+    /// of its first flight.
+    confirmed: AtomicBool,
     started: OnceLock<Instant>,
 }
 
@@ -753,17 +756,32 @@ impl PathKick {
         self.moved.notified().await;
     }
 
-    /// quinn made a controller for another path of the connection: the peer's
-    /// address changed.
-    fn path_changed(&self) {
+    /// quinn made a controller for another path of the connection, or dropped the
+    /// one of a path: the peer's address changed. Also given for what else is
+    /// worth a look at the address by whoever follows it.
+    pub(crate) fn path_changed(&self) {
         self.path.notify_one();
+    }
+
+    /// The handshake of the connection completed. Whoever follows the address is
+    /// woken: the table of reply ports may have a place for the connection now.
+    pub(crate) fn confirm(&self) {
+        self.confirmed.store(true, Ordering::Relaxed);
+        self.path_changed();
+    }
+
+    /// Whether the handshake of the connection completed.
+    pub(crate) fn confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::Relaxed)
     }
 
     /// Resolves after the peer's address changed (or at once, if it did since the
     /// last call). quinn tells nobody else: `PathData::from_previous` clones the
     /// controller for the same IPv4 address with another port, `PathData::new`
     /// has the factory build one for any other address, and `Connection::migrate`
-    /// does one of the two before the address counts.
+    /// does one of the two before the address counts. When the new address was
+    /// not verified in time, quinn puts the path before it back and drops the new
+    /// one with its controller, which is the sign of that ([`PathSign`]).
     ///
     /// It may also resolve when nothing changed: the factory builds the controller
     /// of the first path as well (and one more wherever somebody asks it what it
@@ -849,10 +867,12 @@ impl ControllerFactory for AckWitness {
         Box::new(Witnessed {
             inner: self.inner.clone().build(now, current_mtu),
             hop: self.hop.clone(),
-            kick: self.kick.clone(),
+            sign: PathSign {
+                kick: self.kick.clone(),
+                copied: AtomicBool::new(false),
+            },
             mtu: current_mtu,
             flight: 0,
-            copied: AtomicBool::new(false),
         })
     }
 }
@@ -875,23 +895,47 @@ impl ControllerFactory for AckWitness {
 struct Witnessed {
     inner: Box<dyn Controller>,
     hop: Option<Arc<HopShared>>,
-    kick: Arc<PathKick>,
+    sign: PathSign,
     mtu: u16,
     /// Bytes in flight, as far as a controller is told.
     flight: u64,
+}
+
+/// What the controller of a path tells whoever follows the peer's address, for
+/// quinn tells nothing: that the path began, and that it ended.
+///
+/// It ends with its controller. quinn drops the controller of a path in three
+/// places: with the connection; in `Connection::migrate`, for a path that is left
+/// for good (the sign of the new path is given there as well); and when the
+/// timer of a path validation fires (`Timer::PathValidation`: `self.path = prev`),
+/// which is the one that matters: the peer is at the address before again, and no
+/// controller is made or cloned for that.
+struct PathSign {
+    kick: Arc<PathKick>,
     /// This controller is a clone that was not asked for its window yet. quinn
     /// clones the controller for a new path and asks that one for its window at
     /// once (`PathData::from_previous`, for the pacer); it also clones it for
     /// `Connection::congestion_state`, which the datagram budget of a Brutal
     /// connection calls every 50 ms and which nobody asks for a window. So the
-    /// first question for the window is what tells a change of address.
+    /// first question for the window is what tells a change of address, and a
+    /// clone that was never asked is no path and ends without a sign.
     copied: AtomicBool,
+}
+
+impl Drop for PathSign {
+    fn drop(&mut self) {
+        if !*self.copied.get_mut() {
+            self.kick.path_changed();
+        }
+    }
 }
 
 impl Controller for Witnessed {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         let datagrams = bytes.div_ceil(u64::from(self.mtu.max(1)));
-        self.kick.sent(datagrams.min(u64::from(u32::MAX)) as u32);
+        self.sign
+            .kick
+            .sent(datagrams.min(u64::from(u32::MAX)) as u32);
         self.flight = self.flight.saturating_add(bytes);
         self.inner.on_sent(now, bytes, last_packet_number);
     }
@@ -943,11 +987,12 @@ impl Controller for Witnessed {
     /// flight. quinn sends a datagram while what is in flight and the datagram stay
     /// below the window, hence one datagram more than are to go.
     fn window(&self) -> u64 {
-        if self.copied.load(Ordering::Relaxed) && self.copied.swap(false, Ordering::Relaxed) {
-            self.kick.path_changed();
+        let sign = &self.sign;
+        if sign.copied.load(Ordering::Relaxed) && sign.copied.swap(false, Ordering::Relaxed) {
+            sign.kick.path_changed();
         }
         let window = self.inner.window();
-        match self.kick.left() {
+        match sign.kick.left() {
             0 => window,
             left => {
                 let room = (u64::from(left) + 1) * u64::from(self.mtu);
@@ -965,10 +1010,12 @@ impl Controller for Witnessed {
         Box::new(Self {
             inner: self.inner.clone_box(),
             hop: self.hop.clone(),
-            kick: self.kick.clone(),
+            sign: PathSign {
+                kick: self.sign.kick.clone(),
+                copied: AtomicBool::new(true),
+            },
             mtu: self.mtu,
             flight: 0,
-            copied: AtomicBool::new(true),
         })
     }
 

@@ -829,12 +829,19 @@ fn a_reply_table_full_of_connected_clients_refuses_other_addresses() {
     assert_eq!((replies.get(client(32)), replies.len()), (3, 34));
     assert!((0..32).all(|index| replies.get(client(index)) == 1));
     assert_eq!(replies.searches(), 2, "no search for them in that second");
-    // No connection came of the first flight: its entry is what the next search
-    // finds to go.
+    // The listener tells the table of the connection of a first flight a moment
+    // after the flight: a search in between leaves its entry alone.
     replies.heard_at(forged(502), 2, 42);
-    assert_eq!((replies.get(begins), replies.get(forged(502))), (0, 0));
-    assert_eq!((replies.len(), replies.evicted()), (33, 1));
+    assert_eq!((replies.get(begins), replies.get(forged(502))), (2, 0));
+    assert_eq!((replies.len(), replies.evicted()), (34, 0));
     assert_eq!((replies.searches(), replies.refused()), (3, 503));
+    // No connection came of it: its entry is what the search after that finds to
+    // go, whatever was heard from the address since.
+    replies.heard_at(begins, 2, 43);
+    replies.heard_at(forged(503), 2, 43);
+    assert_eq!((replies.get(begins), replies.get(forged(503))), (0, 0));
+    assert_eq!((replies.len(), replies.evicted()), (33, 1));
+    assert_eq!((replies.searches(), replies.refused()), (4, 504));
     assert!((0..33).all(|index| replies.get(client(index)) != 0));
     drop(kicks);
 }
@@ -985,6 +992,133 @@ fn an_address_holds_a_few_connections_and_no_more() {
     assert!(replies.knows(address));
     drop(late);
     assert!(!replies.knows(address));
+}
+
+/// Whoever holds a user's key can write a client's address on first flights and
+/// take every place at that address with connections whose handshakes never
+/// complete: his are not answered there. A connection whose handshake completed
+/// takes the place of one of those, at the address its client has shown to be at.
+#[tokio::test]
+async fn a_completed_handshake_takes_the_place_of_one_that_did_not() {
+    use crate::congestion::PathKick;
+    async fn told(kick: &PathKick) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), kick.path_changes())
+            .await
+            .is_ok()
+    }
+    let replies = ReplyPorts::new(Duration::from_secs(60), 16);
+    let address = addr("198.51.100.7:4000");
+    let begun: Vec<_> = (0..PATHS_PER_ADDRESS)
+        .map(|_| Arc::new(PathKick::default()))
+        .collect();
+    for kick in &begun {
+        assert!(replies.claim_shown(address, kick));
+    }
+    let known = |kicks: &[Arc<PathKick>]| {
+        let paths = replies.paths.lock().unwrap();
+        kicks
+            .iter()
+            .filter(|kick| {
+                paths[&address]
+                    .iter()
+                    .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
+            })
+            .count()
+    };
+
+    // Not before its own handshake completed, and not at an address quinn only
+    // tries for it.
+    let client = Arc::new(PathKick::default());
+    assert!(!replies.claim_shown(address, &client));
+    client.confirm();
+    assert!(told(&client).await, "worth asking again");
+    assert!(!replies.claim(address, &client));
+    assert_eq!(known(&begun), PATHS_PER_ADDRESS);
+
+    assert!(replies.claim_shown(address, &client));
+    assert_eq!(known(&begun), PATHS_PER_ADDRESS - 1);
+    assert_eq!(
+        replies.paths.lock().unwrap()[&address].len(),
+        PATHS_PER_ADDRESS
+    );
+    // The one that went is told, and gets no place back as it is.
+    let mut gone = None;
+    for kick in &begun {
+        if told(kick).await {
+            assert!(gone.replace(kick.clone()).is_none(), "one of them");
+        }
+    }
+    let gone = gone.expect("told");
+    assert!(!replies.claim_shown(address, &gone));
+    replies.heard_at(address, 1, 1);
+    assert!(client.open() && !gone.open());
+
+    // Completed handshakes keep their places among each other.
+    let mut clients = vec![client];
+    for _ in 1..PATHS_PER_ADDRESS {
+        let client = Arc::new(PathKick::default());
+        client.confirm();
+        assert!(replies.claim_shown(address, &client));
+        clients.push(client);
+    }
+    assert_eq!(known(&begun), 0);
+    let late = Arc::new(PathKick::default());
+    late.confirm();
+    assert!(!replies.claim_shown(address, &late));
+    assert_eq!(known(&clients), PATHS_PER_ADDRESS);
+    clients.pop();
+    assert!(replies.claim_shown(address, &late));
+}
+
+/// A verified first flight gets its entry from the socket, and the listener tells
+/// the table of the connection a moment later. A search of the full table in
+/// between takes the entry for that of a client, in the second of the flight and
+/// in the one after it.
+#[test]
+fn the_entry_of_a_first_flight_waits_for_its_connection() {
+    use crate::congestion::PathKick;
+    let replies = ReplyPorts::new(Duration::from_secs(3600), 4);
+    let client = |index: u16| SocketAddr::new("192.0.2.1".parse().unwrap(), 1000 + index);
+    let forged = |index: u16| SocketAddr::new("203.0.113.9".parse().unwrap(), 4000 + index);
+    let kicks: Vec<_> = (0..3)
+        .map(|index| {
+            let kick = Arc::new(PathKick::default());
+            assert!(replies.claim(client(index), &kick));
+            replies.heard_at(client(index), 1, 0);
+            kick
+        })
+        .collect();
+    // The table is full with one entry that may go; a first flight in the last
+    // moment of a second,
+    replies.heard_at(forged(0), 1, 9);
+    let (begins, never) = (addr("198.51.100.20:6000"), addr("198.51.100.21:6000"));
+    replies.note(begins, 2, 10, true);
+    replies.note(never, 2, 10, true);
+    assert_eq!((replies.len(), replies.evicted()), (5, 1));
+    // and searches of the table in that second and the next, before the listener
+    // came to it.
+    replies.heard_at(forged(1), 1, 10);
+    replies.heard_at(forged(2), 1, 11);
+    assert_eq!((replies.get(begins), replies.get(never)), (2, 2));
+    assert_eq!((replies.len(), replies.refused()), (5, 2));
+    let kick = Arc::new(PathKick::default());
+    assert!(replies.claim(begins, &kick));
+
+    // After that the entry is kept for its connection, and one that no connection
+    // came of goes like any other.
+    replies.heard_at(forged(3), 1, 12);
+    assert_eq!((replies.get(begins), replies.get(never)), (2, 0));
+    assert_eq!((replies.len(), replies.evicted()), (4, 2));
+    // A second flight from an address renews that, and a datagram that is none
+    // does not.
+    replies.note(never, 3, 20, true);
+    replies.heard_at(never, 3, 21);
+    replies.heard_at(forged(4), 1, 21);
+    assert_eq!(replies.get(never), 3);
+    replies.heard_at(never, 3, 22);
+    replies.heard_at(forged(5), 1, 22);
+    assert_eq!(replies.get(never), 0);
+    drop((kicks, kick));
 }
 
 #[test]

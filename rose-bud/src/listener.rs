@@ -122,9 +122,10 @@ pub struct BudListenerConfig {
     /// they were last heard on (only for clients that are not on the first port). When
     /// the table is full, entries of addresses without a connection are evicted. The
     /// entry of a connected client is not, and a connected client always gets one: the
-    /// number bounds the entries of other addresses, and the table can hold as many
-    /// more as there are connections. A client without an entry is answered from the
-    /// first port until its next datagram arrives.
+    /// number bounds the entries of other addresses, and the table can hold two more
+    /// per connection (a client whose address changed a moment ago has two). A
+    /// client without an entry is answered from the first port until its next
+    /// datagram arrives.
     pub reply_ports_capacity: usize,
 }
 
@@ -580,7 +581,10 @@ impl BudListener {
     ///
     /// A connection taken from this listener directly keeps what the listener set
     /// up for the address of its first flight: a change of port there is noticed,
-    /// and the reply port of that address is kept. That the listener goes on doing
+    /// and the reply port of that address is kept (unless four other connections
+    /// lived at that very address when it began, or one of them took its place
+    /// before its handshake completed: nothing is set up for it then, and only
+    /// [`crate::BudServer`] asks again). That the listener goes on doing
     /// so after the client's address changed (a NAT that gave it another mapping)
     /// is the work of [`crate::BudServer`], which follows each connection it
     /// serves; without it such a client is served like one of a listener on one
@@ -874,7 +878,8 @@ pub(crate) struct PathWatch {
     current: SocketAddr,
     /// Whether the table knows the connection at `stable`. It does not when the
     /// connection began at an address at which the table knew as many others as
-    /// it knows at one address.
+    /// it knows at one address, or when one of those took its place before its
+    /// handshake completed.
     known: bool,
 }
 
@@ -904,9 +909,9 @@ impl PathWatch {
         let Some(replies) = self.socket.replies() else {
             return Follow::Same;
         };
-        if !self.known {
-            self.known = replies.claim(self.stable, &self.kick);
-        }
+        // Asked every time: the table may not have known the connection so far, and
+        // a connection whose handshake completed may have taken its place since.
+        self.known = replies.claim_shown(self.stable, &self.kick);
         if remote != self.current {
             if remote != self.stable && !replies.claim(remote, &self.kick) {
                 return Follow::Held;
@@ -919,11 +924,12 @@ impl PathWatch {
                 return Follow::Moved;
             }
         }
-        if self.current == self.stable && !self.known {
-            Follow::Held
+        let known = if self.current == self.stable {
+            self.known
         } else {
-            Follow::Same
-        }
+            replies.claim(self.current, &self.kick)
+        };
+        if known { Follow::Same } else { Follow::Held }
     }
 
     /// The address did not change for long enough: quinn has verified it, or it
@@ -972,6 +978,7 @@ async fn accept_loop(
             }
         };
         let (state_sender, state) = watch::channel(HandshakeState::Pending);
+        let kick = path_kick.as_ref().map(|watch| watch.kick.clone());
         let connection = match connecting.into_0rtt() {
             Ok((connection, established)) => {
                 let shared = shared.clone();
@@ -980,7 +987,13 @@ async fn accept_loop(
                     // Resolves when the handshake completes or the connection is lost.
                     established.await;
                     shared.cache.finish(&ephemeral);
-                    let _ = state_sender.send(if flight.is_confirmed() {
+                    let confirmed = flight.is_confirmed();
+                    // The client answers at the address of its first flight: the
+                    // table of reply ports has a place for it there from now on.
+                    if let Some(kick) = kick.filter(|_| confirmed) {
+                        kick.confirm();
+                    }
+                    let _ = state_sender.send(if confirmed {
                         HandshakeState::Confirmed
                     } else {
                         HandshakeState::Failed

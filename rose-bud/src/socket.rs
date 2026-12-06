@@ -279,10 +279,11 @@ impl Wake for PortWaker {
 /// another address: a full table gives up entries of addresses without a
 /// connection only, and an address with a connection or with a verified first
 /// flight gets its entry also when nothing can go for it. The size of the table
-/// bounds the entries of addresses without a connection; the others are as many
-/// as there are connections. For an address without a connection a full table is
-/// searched at most once per second unless a whole share of it can go, so that
-/// made-up addresses cost no search each.
+/// bounds the entries of addresses without a connection; the others are two per
+/// connection at most (the address that lasted and the one after it) and those
+/// of the first flights of a moment ago. For an address without a connection a
+/// full table is searched at most once per second unless a whole share of it can
+/// go, so that made-up addresses cost no search each.
 pub(crate) struct ReplyPorts {
     map: RwLock<HashMap<SocketAddr, ReplyEntry>>,
     /// The connections to tell when their client is heard on another socket: for
@@ -301,8 +302,8 @@ pub(crate) struct ReplyPorts {
     /// Entries of addresses without a connection: those the last search of a full
     /// table left, and every entry made since. Too high by the entries made since
     /// for addresses with a connection, which costs a search; too low by the
-    /// connections that ended since, which the next search finds, a second later
-    /// at most.
+    /// connections that ended since and the first flights no connection came of,
+    /// which the next search finds, a second later at most.
     spare: AtomicUsize,
     /// The second of the last search of a full table, plus one; 0: none yet.
     searched: AtomicU32,
@@ -315,7 +316,18 @@ struct ReplyEntry {
     index: AtomicU16,
     /// Seconds since the table was made.
     seen: AtomicU32,
+    /// The second from which the entry is one of an address without a connection
+    /// unless a connection is known there; 0 when no first flight came from the
+    /// address. A verified first flight is noted here before the listener has
+    /// made the connection and told the table of it, a moment later: until then
+    /// the entry is that of a client like any other, and a search of the table
+    /// in between must not take it.
+    begun: AtomicU32,
 }
+
+/// The entry of a verified first flight is kept as that of a client for the second
+/// of the flight and the one after it.
+const FLIGHT_SECONDS: u32 = 2;
 
 /// Entries of the reply table of a server; one that is full evicts.
 pub(crate) const REPLY_PORTS_CAPACITY: usize = 65_536;
@@ -334,6 +346,9 @@ const PATHS_MIN_SWEEP: usize = 1024;
 /// given up, an address quinn tries for a connection. The bound is for whoever
 /// holds a user's key and writes one address on many first flights: every
 /// connection known at an address is looked at for every change of socket there.
+/// Such a sender does not get his handshakes completed at an address that is not
+/// his, so a connection whose handshake completed takes the place of one whose
+/// handshake did not when all places are taken.
 const PATHS_PER_ADDRESS: usize = 4;
 
 type Paths = HashMap<SocketAddr, Vec<Weak<PathKick>>>;
@@ -381,13 +396,28 @@ impl ReplyPorts {
     /// table knows the connection there now.
     ///
     /// Several connections can be known at one address, and none of them costs
-    /// another its place: a connection that begins where another one lives (the
-    /// same client again, before the server gave the first one up; or a first
-    /// flight of somebody with a user's key and that address written on it), and a
-    /// connection that quinn moved there before it has verified the address. The
-    /// table does not know the connection only when [`PATHS_PER_ADDRESS`] others
-    /// live at the address; it is worth asking again then.
+    /// another its place when it ends: a connection that begins where another one
+    /// lives (the same client again, before the server gave the first one up; or a
+    /// first flight of somebody with a user's key and that address written on it),
+    /// and a connection that quinn moved there before it has verified the address.
+    ///
+    /// When [`PATHS_PER_ADDRESS`] others live at the address, the connection is
+    /// not known there, and it is worth asking again.
     pub(crate) fn claim(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
+        self.place(remote, kick, false)
+    }
+
+    /// [`ReplyPorts::claim`] for the address the client has shown to be at: that
+    /// of its first flight, or one that lasted. When all places there are taken, a
+    /// connection whose handshake completed takes the place of one whose
+    /// handshake did not, which is told so that it asks again. An address quinn
+    /// only tries for a connection takes nobody's place: anybody on the path can
+    /// make quinn try one.
+    pub(crate) fn claim_shown(&self, remote: SocketAddr, kick: &Arc<PathKick>) -> bool {
+        self.place(remote, kick, true)
+    }
+
+    fn place(&self, remote: SocketAddr, kick: &Arc<PathKick>, shown: bool) -> bool {
         let mut paths = self.paths.lock().unwrap();
         if paths.len() >= self.paths_sweep_at.load(Ordering::Relaxed) {
             paths.retain(|_, known| {
@@ -400,15 +430,26 @@ impl ReplyPorts {
                 .store((paths.len() * 2).max(PATHS_MIN_SWEEP), Ordering::Relaxed);
         }
         let known = paths.entry(Self::key(remote)).or_default();
+        known.retain(|kick| kick.strong_count() > 0);
         if known
             .iter()
             .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(kick)))
         {
             return true;
         }
-        known.retain(|kick| kick.strong_count() > 0);
         if known.len() >= PATHS_PER_ADDRESS {
-            return false;
+            if !shown || !kick.confirmed() {
+                return false;
+            }
+            let unconfirmed = known
+                .iter()
+                .position(|known| known.upgrade().is_none_or(|known| !known.confirmed()));
+            let Some(unconfirmed) = unconfirmed else {
+                return false;
+            };
+            if let Some(gone) = known.swap_remove(unconfirmed).upgrade() {
+                gone.path_changed();
+            }
         }
         known.push(Arc::downgrade(kick));
         true
@@ -464,6 +505,11 @@ impl ReplyPorts {
                 Some(entry) if index != 0 => {
                     let before = entry.index.swap(index as u16, Ordering::Relaxed);
                     entry.seen.store(now, Ordering::Relaxed);
+                    if flight {
+                        entry
+                            .begun
+                            .store(now.saturating_add(FLIGHT_SECONDS), Ordering::Relaxed);
+                    }
                     drop(map);
                     if usize::from(before) != index {
                         self.moved(key);
@@ -505,11 +551,20 @@ impl ReplyPorts {
             }
             self.spare.fetch_add(1, Ordering::Relaxed);
         }
+        // An entry that another reader made in between keeps what a first flight
+        // noted in it.
+        let begun = if flight {
+            now.saturating_add(FLIGHT_SECONDS)
+        } else {
+            map.get(&key)
+                .map_or(0, |entry| entry.begun.load(Ordering::Relaxed))
+        };
         let before = map.insert(
             key,
             ReplyEntry {
                 index: AtomicU16::new(index as u16),
                 seen: AtomicU32::new(now),
+                begun: AtomicU32::new(begun),
             },
         );
         drop(map);
@@ -562,7 +617,9 @@ impl ReplyPorts {
     ///
     /// A client (an address with a connection or with a first flight) gets its
     /// entry also when no room could be made: the table then grows past its size,
-    /// by no more than there are connections. For any other address the table is
+    /// by no more than two entries per connection and those of the first flights
+    /// of the last [`FLIGHT_SECONDS`] seconds, which are kept like those of
+    /// connected clients. For any other address the table is
     /// only searched when a whole share of it may go, or once in a second: what
     /// such an address costs must not grow with the table. That holds for a client
     /// as well, whose address is as easily written on a datagram.
@@ -585,7 +642,9 @@ impl ReplyPorts {
 
         let mut spare: Vec<(u32, SocketAddr)> = map
             .iter()
-            .filter(|(key, _)| !Self::connected(&paths, key))
+            .filter(|(key, entry)| {
+                now >= entry.begun.load(Ordering::Relaxed) && !Self::connected(&paths, key)
+            })
             .map(|(key, entry)| (entry.seen.load(Ordering::Relaxed), *key))
             .collect();
         // Nothing goes when the sweep made room. A share goes also when the
