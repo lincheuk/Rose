@@ -788,6 +788,25 @@ a connection that sends nothing and is closed when the confirmation fails to arr
 the destination says goes out encrypted under keys it does not have, and no more of it
 than the amplification limit of section 8 allows.
 
+**Several listeners with one server key.** Each listener keeps its own replay table;
+the ports of one listener with a port set (section 8.3) share it. Where several
+listeners (separate processes, separate listeners on different ports, or separate
+hosts) hold the same `S_priv`, a first flight accepted by one of them can be replayed
+to another for as long as its timestamp is within the window, exactly as after a
+restart (above): the other listener processes the 0-RTT data that came with it and, in
+this implementation, dials the destination of a TCP relay request once more. At most
+one listener completes the handshake of a given first flight, since completing it
+needs the client's ephemeral key; a copy replayed to any other listener never
+completes. Keys of handshake and application data, the authentication of both ends,
+and everything the server holds back until confirmation (sections 4.6 and 9) are not
+affected. A deployment that runs several listeners with one server key MUST therefore
+accept this exposure for 0-RTT data and early dials, or refuse 0-RTT on all of them,
+or give each listener its own server key. With 0-RTT refused, a replayed first flight
+still passes section 8.1 at another listener, is answered with message 2 and holds a
+place among the connections that have not completed their handshake, for at most
+`handshake_timeout`, but carries no data and causes no dial. A start-up quarantine
+(if implemented) does not close this exposure.
+
 ## 10. Security considerations
 
 * **The server public key is a group secret.** `DK` is symmetric and every client
@@ -1062,7 +1081,8 @@ Not implemented in this crate:
   It is not written to disk on shutdown, not shared between processes or servers, and
   there is no start-up quarantine: after a restart, first flights recorded in the last
   240 seconds can be replayed (section 9). Deployments that run several listeners with
-  the same server key have the same exposure between listeners.
+  the same server key have the same exposure between listeners; section 9 says what
+  is and is not affected, and what such a deployment must do.
 * **Per-user quota in the replay table.** One user can fill the table (default
   capacity 262144 entries) and so keep others from connecting until entries expire.
   There is no fallback to "accept without 0-RTT".
