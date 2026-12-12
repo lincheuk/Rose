@@ -15,13 +15,12 @@ use super::{
 use crate::config::{BudTransport, MAX_CLIENT_HELLO, MAX_SERVER_SETTINGS};
 use crate::congestion::{ClosePass, Deferred, SharedControllerFactory, cubic_factory};
 use crate::crypto;
-use crate::keys::{ServerKeys, UID_LEN, UserKey};
-use crate::listener::{
-    BudIncoming, BudListenerConfig, BudUser, CongestionSelector, ServerSettings, build_user_table,
-};
+use crate::keys::{ServerKeys, ServerPublicKey};
+use crate::listener::{BudIncoming, BudListenerConfig, CongestionSelector, ServerSettings};
 use crate::noise::{self, Binding, Message1, ServerHandshake};
 use crate::packet::BudCipher;
 use crate::socket::{BudSocket, SocketCounters};
+use crate::users::UserIndex;
 use crate::{Error, Result};
 use bytes::Bytes;
 use quinn::{Connection, RecvStream, SendStream, VarInt};
@@ -148,12 +147,12 @@ impl Drop for Slot {
     }
 }
 
-type UserTable = HashMap<[u8; UID_LEN], Arc<BudUser>>;
-
 /// State shared by the accept loop, the connections and the TCP fallback.
 pub(crate) struct Shared {
     keys: ServerKeys,
-    users: RwLock<UserTable>,
+    /// The users, as in the other appearance: a lookup takes the table and lets go
+    /// of the lock before the X25519 operation.
+    users: RwLock<Arc<UserIndex>>,
     /// As in the other appearance: the key a message 1 with an unknown user id is
     /// opened under.
     stand_in: Zeroizing<[u8; 32]>,
@@ -181,18 +180,24 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn lookup_user(&self, uid: &[u8; UID_LEN]) -> Option<Arc<BudUser>> {
-        self.users
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(uid)
-            .cloned()
+    /// The user table as it is now.
+    fn users(&self) -> Arc<UserIndex> {
+        self.users.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub(crate) fn set_users(&self, users: Vec<BudUser>) -> Result<()> {
-        let table = build_user_table(users, &self.keys.public_key())?;
-        *self.users.write().unwrap_or_else(|e| e.into_inner()) = table;
-        Ok(())
+    /// Puts `index` in place of the user table.
+    pub(crate) fn set_index(&self, index: Arc<UserIndex>) {
+        // As in the other appearance: the table given up is wiped outside the lock.
+        let old = std::mem::replace(
+            &mut *self.users.write().unwrap_or_else(|e| e.into_inner()),
+            index,
+        );
+        drop(old);
+    }
+
+    /// The server public key the users' ids belong to.
+    pub(crate) fn server_public_key(&self) -> ServerPublicKey {
+        self.keys.public_key()
     }
 
     /// Stops what the listener started: the connections that have not authenticated
@@ -285,7 +290,7 @@ pub(crate) fn start(
         return Err(Error::Config("accept_backlog must be non-zero"));
     }
     let site = Arc::new(StaticSite::load(&h3.site_dir)?);
-    let users = build_user_table(config.users, &config.keys.public_key())?;
+    let users = UserIndex::build(config.users, &config.keys.public_key())?;
 
     let pre_auth = pre_auth_transport(&config.transport);
     let first = config
@@ -318,7 +323,7 @@ pub(crate) fn start(
     let stand_in_message = stand_in_message();
     let shared = Arc::new(Shared {
         keys: config.keys,
-        users: RwLock::new(users),
+        users: RwLock::new(Arc::new(users)),
         stand_in: Zeroizing::new(crypto::random_array()),
         settings: config.settings,
         selector: config.congestion_selector.clone(),
@@ -846,31 +851,31 @@ impl Session {
             ekm: &self.ekm,
             path: bound_path,
         };
-        let mut user = None;
-        let read =
-            ServerHandshake::read_with(&shared.keys, &message, &shared.stand_in, binding, |uid| {
-                user = shared.lookup_user(uid);
-                user.as_ref()
-                    .map(|user: &Arc<BudUser>| -> UserKey { user.key.clone() })
-            });
+        // The key is found at the same cost whether the id is anybody's, and the
+        // user is taken only for a request that authenticates.
+        let users = shared.users();
+        let read = ServerHandshake::read_resolved(&shared.keys, &message, binding, |uid| {
+            users.resolve(uid, &shared.stand_in)
+        });
         shared
             .counters
             .handshake_reads
             .fetch_add(1, Ordering::Relaxed);
         let path_matches = crypto::ct_eq(&crypto::hash(&[path]), &shared.auth_path);
-        let fields = read.as_ref().is_ok_and(|handshake| {
+        let fields = read.as_ref().is_ok_and(|(handshake, _)| {
             (handshake.flags == 0) & (handshake.payload.len() <= MAX_CLIENT_HELLO)
         });
         let accepted = read.is_ok()
-            & user.is_some()
             & real
             & (message.timestamp == 0)
             & fields
             & path_matches
             & (received.request.method == "POST");
-        let (Ok(handshake), Some(user), true) = (read, user, accepted) else {
+        let (Ok((handshake, index)), true) = (read, accepted) else {
             return Verdict::Refused;
         };
+        let user = users.user(index).clone();
+        drop(users);
 
         // From here on the client is a known user.
         let client_hello = handshake.payload.clone();

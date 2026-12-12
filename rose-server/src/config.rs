@@ -334,12 +334,44 @@ fn build_inbounds(
                 }
                 rose_bud::ServerAppearance::Stealth => None,
             };
+            // Said only when it is on: otherwise a restart that refuses connections
+            // for four minutes looks like a fault.
+            let quarantine = if cfg.startup_quarantine {
+                ", start-up quarantine"
+            } else {
+                ""
+            };
+            // The limits of one user, when the configuration sets either, as they
+            // apply: each one at most the one it is part of.
+            let limits = if BUD_USER_LIMITS
+                .iter()
+                .any(|key| obj.get(*key).is_some_and(|v| !matches!(v, JsonValue::Null)))
+            {
+                let entries = cfg.replay_cache_per_user.min(cfg.replay_cache_capacity);
+                let handshakes = cfg.handshakes_per_user.min(entries);
+                let cut = |limit: usize, asked: usize| {
+                    if limit < asked {
+                        format!(" (cut from {asked})")
+                    } else {
+                        String::new()
+                    }
+                };
+                format!(
+                    ", per user {entries} entries{}, {handshakes} handshakes{}",
+                    cut(entries, cfg.replay_cache_per_user),
+                    cut(handshakes, cfg.handshakes_per_user)
+                )
+            } else {
+                String::new()
+            };
             let server = rose_bud::BudServer::with_dialer(cfg, dialer)
                 .map_err(|e| format!("{path}: {e}"))?;
             let summary = match (h3, more_ports) {
                 (Some(h3), _) => format!("{tag} (bud h3 @ {listen}{h3})"),
-                (None, 0) => format!("{tag} (bud @ {listen})"),
-                (None, more) => format!("{tag} (bud @ {listen} +{more} ports)"),
+                (None, 0) => format!("{tag} (bud @ {listen}{limits}{quarantine})"),
+                (None, more) => {
+                    format!("{tag} (bud @ {listen} +{more} ports{limits}{quarantine})")
+                }
             };
             return Ok(vec![(Arc::new(BudInbound::new(tag, server)), summary)]);
         }
@@ -1415,6 +1447,10 @@ fn bud_appearance(obj: &BTreeMap<String, JsonValue>, path: &str) -> ConfigResult
     }
 }
 
+/// The limits of one user in the replay table of a Bud inbound, which only the
+/// `stealth` appearance has.
+const BUD_USER_LIMITS: [&str; 2] = ["replay_cache_per_user", "handshakes_per_user"];
+
 /// The fields of a Bud inbound that only the `h3` appearance has, besides `tls`.
 const BUD_H3_FIELDS: [&str; 3] = ["site_dir", "auth_path", "tcp_fallback"];
 
@@ -1454,6 +1490,18 @@ fn bud_h3_config(
         return Err(format!(
             "{path}.zero_rtt: {h3} has no 0-RTT; remove the field or set it to false"
         ));
+    }
+    if opt_bool(obj, "startup_quarantine", path)? == Some(true) {
+        return Err(format!(
+            "{path}.startup_quarantine: {h3} keeps no replay table to protect; remove the field or set it to false"
+        ));
+    }
+    for key in BUD_USER_LIMITS {
+        if obj.get(key).is_some_and(|v| !matches!(v, JsonValue::Null)) {
+            return Err(format!(
+                "{path}.{key}: {h3} keeps no replay table; remove the field"
+            ));
+        }
     }
     if obj
         .get("hop_ports")
@@ -1599,7 +1647,37 @@ fn bud_config(
                 .map_err(|e| format!("{path}.quic: {e}"))?,
         );
     }
+    // Refuses new connections for at least 241 s after every start, so that first
+    // flights recorded before the restart cannot be replayed into the empty replay
+    // table. `bud_h3_config` has refused `true` for the `h3` appearance.
+    if let Some(quarantine) = opt_bool(obj, "startup_quarantine", path)?
+        && matches!(cfg.appearance, rose_bud::ServerAppearance::Stealth)
+    {
+        cfg = cfg.with_startup_quarantine(quarantine);
+    }
+    // What one user (one key, however many clients share it) may hold of the replay
+    // table: `bud_h3_config` has refused both for the `h3` appearance. Above the table,
+    // or the user's entries, a limit is cut to that.
+    if let Some(entries) = bud_user_limit(obj, "replay_cache_per_user", path)? {
+        cfg = cfg.with_replay_cache_per_user(entries);
+    }
+    if let Some(handshakes) = bud_user_limit(obj, "handshakes_per_user", path)? {
+        cfg = cfg.with_handshakes_per_user(handshakes);
+    }
     Ok(cfg)
+}
+
+/// A limit of one user in the replay table: a whole number, at least 1.
+fn bud_user_limit(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    path: &str,
+) -> ConfigResult<Option<usize>> {
+    match opt_u64(obj, key, path)? {
+        None => Ok(None),
+        Some(0) => Err(format!("{path}.{key}: must be at least 1")),
+        Some(limit) => Ok(Some(usize::try_from(limit).unwrap_or(usize::MAX))),
+    }
 }
 
 fn parse_bud_users(
@@ -1885,6 +1963,9 @@ fn validate_inbound_keys(
             "udp",
             "zero_rtt",
             "quic",
+            "startup_quarantine",
+            "replay_cache_per_user",
+            "handshakes_per_user",
         ],
         "masque" => &["users", "allow_anonymous"],
         "vless" | "vmess" | "anytls" | "naive" => &["users"],
@@ -2297,6 +2378,11 @@ mod tests {
             (r#""udp": "yes""#, ".udp: expected boolean"),
             (r#""zero_rtt": 1"#, ".zero_rtt: expected boolean"),
             (r#""quic": "sometimes""#, ".quic:"),
+            (r#""startup_quarantine": "yes""#, ".startup_quarantine: expected boolean"),
+            (r#""replay_cache_per_user": 0"#, ".replay_cache_per_user: must be at least 1"),
+            (r#""handshakes_per_user": 0"#, ".handshakes_per_user: must be at least 1"),
+            (r#""handshakes_per_user": "many""#, ".handshakes_per_user:"),
+            (r#""replay_cache_per_user": -1"#, ".replay_cache_per_user:"),
         ] {
             let raw = bud_inbound(&private_key, &format!("{users}, {option}"));
             let message = load_str(&raw).err().expect("config must be rejected");
@@ -2384,6 +2470,78 @@ mod tests {
         let cfg = bud_options(r#", "max_send_mbps": 0.524288, "recv_mbps": 0.525"#);
         assert_eq!(cfg.max_send_rate, Some(rose_bud::MIN_BRUTAL_RATE));
         assert_eq!(cfg.recv_rate, 65_625);
+    }
+
+    #[test]
+    fn bud_inbound_startup_quarantine_is_off_unless_asked_for() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+
+        assert!(!bud_options("").startup_quarantine);
+        assert!(!bud_options(r#", "startup_quarantine": false"#).startup_quarantine);
+        assert!(bud_options(r#", "startup_quarantine": true"#).startup_quarantine);
+
+        let summary = |more: &str| {
+            load_str(&bud_inbound(&private_key, &format!("{users}{more}")))
+                .unwrap()
+                .inbound_summaries
+        };
+        assert_eq!(
+            summary(r#", "startup_quarantine": true"#),
+            ["bud-in (bud @ 127.0.0.1:4433, start-up quarantine)"]
+        );
+        assert_eq!(
+            summary(r#", "startup_quarantine": true, "hop_ports": "20000-20002""#),
+            ["bud-in (bud @ 127.0.0.1:4433 +3 ports, start-up quarantine)"]
+        );
+        assert_eq!(
+            summary(r#", "startup_quarantine": false"#),
+            ["bud-in (bud @ 127.0.0.1:4433)"]
+        );
+    }
+
+    #[test]
+    fn bud_inbound_takes_the_limits_of_one_user() {
+        let private_key = rose_bud::ServerKeys::generate().secret_base64();
+        let user_key = rose_bud::UserKey::generate().to_base64();
+        let users = format!(r#""users": [{{ "name": "alice", "key": "{user_key}" }}]"#);
+
+        let defaults = bud_options("");
+        assert_eq!((defaults.replay_cache_per_user, defaults.handshakes_per_user), (1024, 64));
+        let set = bud_options(r#", "replay_cache_per_user": 4096, "handshakes_per_user": 128"#);
+        assert_eq!((set.replay_cache_per_user, set.handshakes_per_user), (4096, 128));
+
+        // The summary says what applies when either is set, and what was cut.
+        let summary = |more: &str| {
+            load_str(&bud_inbound(&private_key, &format!("{users}{more}")))
+                .unwrap()
+                .inbound_summaries
+        };
+        for (more, expect) in [
+            (
+                r#", "replay_cache_per_user": 4096, "handshakes_per_user": 128"#,
+                "bud-in (bud @ 127.0.0.1:4433, per user 4096 entries, 128 handshakes)",
+            ),
+            (
+                r#", "handshakes_per_user": 64"#,
+                "bud-in (bud @ 127.0.0.1:4433, per user 1024 entries, 64 handshakes)",
+            ),
+            (
+                r#", "replay_cache_per_user": 300000"#,
+                "bud-in (bud @ 127.0.0.1:4433, per user 262144 entries (cut from 300000), 64 handshakes)",
+            ),
+            (
+                r#", "replay_cache_per_user": 100, "handshakes_per_user": 200, "startup_quarantine": true"#,
+                "bud-in (bud @ 127.0.0.1:4433, per user 100 entries, 100 handshakes (cut from 200), start-up quarantine)",
+            ),
+            (
+                r#", "replay_cache_per_user": null, "handshakes_per_user": null"#,
+                "bud-in (bud @ 127.0.0.1:4433)",
+            ),
+        ] {
+            assert_eq!(summary(more), [expect], "{more}");
+        }
     }
 
     #[test]
@@ -2580,7 +2738,9 @@ mod tests {
             r#", "tcp_fallback": true, "congestion": "brutal", "max_send_mbps": 100,
                "recv_mbps": 50, "ack_threshold": 4, "idle_timeout_secs": 300,
                "handshake_timeout_secs": 5, "udp": false, "zero_rtt": false, "quic": "block",
-               "hop_ports": null, "reality": null, "transport": null"#,
+               "startup_quarantine": false, "replay_cache_per_user": null,
+               "handshakes_per_user": null, "hop_ports": null, "reality": null,
+               "transport": null"#,
         );
         let loaded = load_str(&bud_inbound(&private_key, &full)).unwrap();
         assert_eq!(loaded.inbound_summaries.len(), 1);
@@ -2599,6 +2759,7 @@ mod tests {
         assert_eq!(h3.limits.handshake_timeout, Duration::from_secs(7));
         assert_eq!(cfg.handshake_timeout, Duration::from_secs(7));
         assert!(!cfg.accept_zero_rtt, "the appearance has no 0-RTT");
+        assert!(!cfg.startup_quarantine);
         assert_eq!(cfg.hop_ports, None);
         assert_eq!(cfg.congestion, rose_bud::CongestionControl::Bbr);
         assert!(cfg.udp_enabled);
@@ -2629,6 +2790,22 @@ mod tests {
                 ".zero_rtt: the \"h3\" appearance has no 0-RTT",
             ),
             (r#", "zero_rtt": 1"#, ".zero_rtt: expected boolean"),
+            (
+                r#", "startup_quarantine": true"#,
+                ".startup_quarantine: the \"h3\" appearance keeps no replay table",
+            ),
+            (
+                r#", "startup_quarantine": "on""#,
+                ".startup_quarantine: expected boolean",
+            ),
+            (
+                r#", "replay_cache_per_user": 1024"#,
+                ".replay_cache_per_user: the \"h3\" appearance keeps no replay table",
+            ),
+            (
+                r#", "handshakes_per_user": 64"#,
+                ".handshakes_per_user: the \"h3\" appearance keeps no replay table",
+            ),
             (
                 r#", "hop_ports": "20000-20063""#,
                 ".hop_ports: the \"h3\" appearance listens on one port",

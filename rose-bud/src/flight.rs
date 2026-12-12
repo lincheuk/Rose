@@ -5,6 +5,7 @@
 
 use crate::congestion::PathKick;
 use crate::crypto;
+use crate::keys::UID_LEN;
 use crate::listener::BudUser;
 use crate::noise::{self, ServerHandshake};
 use crate::packet::BudCipher;
@@ -136,6 +137,8 @@ pub(crate) enum FlightState {
 
 struct Entry {
     dcid: [u8; INITIAL_DCID_LEN],
+    /// The user whose key opened message 1: the one the entry counts against.
+    uid: [u8; UID_LEN],
     state: FlightState,
     /// When the flight was verified.
     recorded: Instant,
@@ -171,6 +174,37 @@ impl Entry {
     }
 }
 
+/// What the cache holds for one user.
+#[derive(Default)]
+struct UserCount {
+    /// Entries of the user's flights.
+    entries: usize,
+    /// Those of them whose handshake is not over: pending or active.
+    in_flight: usize,
+}
+
+/// The flight of `entry` is over, or will not begin: it no longer counts as
+/// in flight, nor as waiting if it did. Once only: an entry that is over already is
+/// left as it is, so that a late or second [`ReplayCache::finish`] changes nothing.
+fn end_handshake(
+    entry: &mut Entry,
+    pending: &mut usize,
+    users: &mut HashMap<[u8; UID_LEN], UserCount>,
+) {
+    if entry.state == FlightState::Finished {
+        return;
+    }
+    if entry.state == FlightState::Pending {
+        debug_assert!(*pending > 0);
+        *pending = pending.saturating_sub(1);
+    }
+    if let Some(count) = users.get_mut(&entry.uid) {
+        debug_assert!(count.in_flight > 0);
+        count.in_flight = count.in_flight.saturating_sub(1);
+    }
+    entry.close();
+}
+
 #[derive(Default)]
 struct Inner {
     by_ephemeral: HashMap<[u8; 32], Entry>,
@@ -182,6 +216,10 @@ struct Inner {
     waiting: VecDeque<(Instant, [u8; 32])>,
     /// Entries that are [`FlightState::Pending`].
     pending: usize,
+    /// The users with entries, and what they hold. A user is here exactly while
+    /// some entry counts against the user: the counts of a user who was removed go
+    /// as that user's entries expire.
+    users: HashMap<[u8; UID_LEN], UserCount>,
 }
 
 impl Inner {
@@ -198,8 +236,7 @@ impl Inner {
                 if now.saturating_duration_since(recorded) < PENDING_LIFETIME {
                     break;
                 }
-                entry.close();
-                self.pending -= 1;
+                end_handshake(entry, &mut self.pending, &mut self.users);
             }
             self.waiting.pop_front();
         }
@@ -229,12 +266,51 @@ impl Inner {
                 self.order.push_back((now, ephemeral));
                 continue;
             }
-            if let Some(entry) = self.by_ephemeral.remove(&ephemeral) {
+            if let Some(mut entry) = self.by_ephemeral.remove(&ephemeral) {
                 self.by_dcid.remove(&entry.dcid);
-                if entry.state == FlightState::Pending {
-                    self.pending -= 1;
+                end_handshake(&mut entry, &mut self.pending, &mut self.users);
+                if let Some(count) = self.users.get_mut(&entry.uid) {
+                    debug_assert!(count.entries > count.in_flight);
+                    count.entries = count.entries.saturating_sub(1);
+                    if count.entries == 0 {
+                        self.users.remove(&entry.uid);
+                    }
                 }
             }
+        }
+    }
+
+    /// Asserts what holds between the cache's maps and counts, for the tests.
+    #[cfg(test)]
+    fn check_invariants(&self, per_user: usize, in_flight_per_user: usize, capacity: usize) {
+        let entries = self.by_ephemeral.len();
+        assert!(entries <= capacity);
+        assert_eq!(self.by_dcid.len(), entries);
+        assert_eq!(self.order.len(), entries);
+        assert!(self.waiting.len() <= entries);
+        let mut counted: HashMap<[u8; UID_LEN], UserCount> = HashMap::new();
+        let mut pending = 0;
+        for (ephemeral, entry) in &self.by_ephemeral {
+            assert_eq!(self.by_dcid.get(&entry.dcid), Some(ephemeral));
+            let count = counted.entry(entry.uid).or_default();
+            count.entries += 1;
+            if entry.state != FlightState::Finished {
+                count.in_flight += 1;
+            }
+            if entry.state == FlightState::Pending {
+                pending += 1;
+            }
+        }
+        assert_eq!(self.pending, pending);
+        assert_eq!(self.users.len(), counted.len());
+        for (uid, count) in &counted {
+            let held = &self.users[uid];
+            assert_eq!(
+                (held.entries, held.in_flight),
+                (count.entries, count.in_flight)
+            );
+            assert!(held.in_flight <= held.entries);
+            assert!(held.entries <= per_user && held.in_flight <= in_flight_per_user);
         }
     }
 }
@@ -245,6 +321,30 @@ pub(crate) struct ReplayCache {
     capacity: usize,
     /// The most flights that wait to be accepted at one time.
     pending_capacity: usize,
+    /// The most entries one user has: [`crate::BudListenerConfig::replay_cache_per_user`],
+    /// at most `capacity`.
+    per_user: usize,
+    /// The most flights of one user in flight:
+    /// [`crate::BudListenerConfig::handshakes_per_user`], at most `per_user`.
+    in_flight_per_user: usize,
+}
+
+/// What [`ReplayCache::insert`] did with a flight.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inserted {
+    /// On record.
+    Yes,
+    /// Either key is on record already: a flight that came twice at once.
+    Duplicate,
+    /// Its user has as many entries as one user may have.
+    UserQuota,
+    /// Its user has as many handshakes in flight as one user may have.
+    UserInFlight,
+    /// The cache is full.
+    Full,
+    /// Too many flights wait to be accepted.
+    PendingFull,
 }
 
 /// What the socket filter should do with a first-flight datagram whose ephemeral key is
@@ -265,12 +365,23 @@ pub(crate) enum Seen {
 
 impl ReplayCache {
     /// A cache of at most `capacity` entries, of which at most `pending_capacity` wait
-    /// to be accepted.
-    pub(crate) fn new(capacity: usize, pending_capacity: usize) -> Self {
+    /// to be accepted, with at most `per_user` entries and `in_flight_per_user`
+    /// handshakes in flight for one user. A limit above the one it is part of is that
+    /// one: `per_user` above `capacity` is `capacity`, `in_flight_per_user` above the
+    /// user's entries is that.
+    pub(crate) fn new(
+        capacity: usize,
+        pending_capacity: usize,
+        per_user: usize,
+        in_flight_per_user: usize,
+    ) -> Self {
+        let per_user = per_user.min(capacity);
         Self {
             inner: Mutex::new(Inner::default()),
             capacity,
             pending_capacity,
+            per_user,
+            in_flight_per_user: in_flight_per_user.min(per_user),
         }
     }
 
@@ -312,20 +423,44 @@ impl ReplayCache {
         }
     }
 
-    /// Records a freshly verified first flight. Returns `false`, recording nothing, when
-    /// the cache is full, when too many flights wait to be accepted, or when either key
-    /// is already present. `wall` is the clock that judges timestamps.
-    pub(crate) fn insert(&self, record: Record<'_>, now: Instant, wall: Option<u32>) -> bool {
+    /// Records a freshly verified first flight and counts it against its user, both in
+    /// one step: this is the one place where a flight is charged to a user, after
+    /// message 1 opened under the user's key and everything in it was found right.
+    /// Records nothing when either key is already present, when the user has as many
+    /// entries or handshakes in flight as one user may have, when the cache is full or
+    /// when too many flights wait to be accepted, and says which. The user's limits
+    /// come before the others: whoever fills them is told so, and the flights of
+    /// everybody else are not counted against what they did. `wall` is the clock that
+    /// judges timestamps.
+    pub(crate) fn insert(&self, record: Record<'_>, now: Instant, wall: Option<u32>) -> Inserted {
         let mut inner = self.lock();
         inner.settle(now);
         inner.expire(now, wall);
-        if inner.by_ephemeral.len() >= self.capacity
-            || inner.pending >= self.pending_capacity
-            || inner.by_ephemeral.contains_key(&record.ephemeral)
+        if inner.by_ephemeral.contains_key(&record.ephemeral)
             || inner.by_dcid.contains_key(&record.dcid)
         {
-            return false;
+            return Inserted::Duplicate;
         }
+        let uid = record.verified.handshake.uid;
+        let (entries, in_flight) = inner
+            .users
+            .get(&uid)
+            .map_or((0, 0), |count| (count.entries, count.in_flight));
+        if entries >= self.per_user {
+            return Inserted::UserQuota;
+        }
+        if in_flight >= self.in_flight_per_user {
+            return Inserted::UserInFlight;
+        }
+        if inner.by_ephemeral.len() >= self.capacity {
+            return Inserted::Full;
+        }
+        if inner.pending >= self.pending_capacity {
+            return Inserted::PendingFull;
+        }
+        let count = inner.users.entry(uid).or_default();
+        count.entries += 1;
+        count.in_flight += 1;
         inner.by_dcid.insert(record.dcid, record.ephemeral);
         inner.order.push_back((now, record.ephemeral));
         inner.waiting.push_back((now, record.ephemeral));
@@ -334,6 +469,7 @@ impl ReplayCache {
             record.ephemeral,
             Entry {
                 dcid: record.dcid,
+                uid,
                 state: FlightState::Pending,
                 recorded: now,
                 timestamp: record.timestamp,
@@ -343,7 +479,7 @@ impl ReplayCache {
                 verified: Some(record.verified),
             },
         );
-        true
+        Inserted::Yes
     }
 
     /// Whether a first flight under `dcid` was verified from `remote` and its
@@ -383,7 +519,8 @@ impl ReplayCache {
         }
         let flight = entry.flight.clone()?;
         entry.state = FlightState::Active;
-        inner.pending -= 1;
+        debug_assert!(inner.pending > 0);
+        inner.pending = inner.pending.saturating_sub(1);
         Some((ephemeral, flight))
     }
 
@@ -403,21 +540,46 @@ impl ReplayCache {
     }
 
     /// Marks the handshake of `ephemeral` as over. The entry keeps blocking replays until
-    /// it expires.
+    /// it expires. Calling it again, or for a flight that waited too long or is gone,
+    /// changes nothing.
     pub(crate) fn finish(&self, ephemeral: &[u8; 32]) {
-        let mut inner = self.lock();
-        let Some(entry) = inner.by_ephemeral.get_mut(ephemeral) else {
-            return;
-        };
-        let waited = entry.state == FlightState::Pending;
-        entry.close();
-        if waited {
-            inner.pending -= 1;
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        if let Some(entry) = inner.by_ephemeral.get_mut(ephemeral) {
+            end_handshake(entry, &mut inner.pending, &mut inner.users);
         }
     }
 
-    /// Number of remembered first flights.
-    pub(crate) fn len(&self) -> usize {
-        self.lock().by_ephemeral.len()
+    /// The number of remembered first flights and of the users they belong to. Read
+    /// as they are, and nothing else done under the lock, which the socket filter
+    /// takes for every first flight: entries that expired since the last flight was
+    /// recorded are still counted, and go when the next one is.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let inner = self.lock();
+        (inner.by_ephemeral.len(), inner.users.len())
+    }
+
+    /// [`ReplayCache::counts`] once what waited too long and what expired at `now`,
+    /// with `wall` on the clock that judges timestamps, has been let go, as it is
+    /// before a flight is recorded. For the tests.
+    #[cfg(test)]
+    pub(crate) fn counts_after(&self, now: Instant, wall: Option<u32>) -> (usize, usize) {
+        {
+            let mut inner = self.lock();
+            inner.settle(now);
+            inner.expire(now, wall);
+        }
+        self.counts()
+    }
+
+    /// Asserts the cache's invariants, for the tests.
+    #[cfg(test)]
+    fn check_invariants(&self) {
+        self.lock()
+            .check_invariants(self.per_user, self.in_flight_per_user, self.capacity);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/flight.rs"]
+mod tests;

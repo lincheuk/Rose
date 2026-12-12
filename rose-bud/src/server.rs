@@ -6,8 +6,9 @@ use crate::congestion::{
     BrutalFactory, CongestionControl, bbr_factory, cubic_factory, is_configurable_rate,
 };
 use crate::listener::{
-    BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector, Follow,
-    MAX_LISTEN_PORTS, ServerAppearance, ServerSettings,
+    BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector,
+    DEFAULT_HANDSHAKES_PER_USER, DEFAULT_REPLAY_CACHE_PER_USER, Follow, MAX_LISTEN_PORTS,
+    ServerAppearance, ServerSettings,
 };
 use crate::ports::PortSet;
 use crate::protocol::{
@@ -17,6 +18,7 @@ use crate::protocol::{
 use crate::quic::QuicPolicy;
 use crate::stream::relay;
 use crate::udp::{Direction, FlowKey, Mux, UdpCounters, UdpStats};
+use crate::users::UserIndex;
 use crate::{BudTransport, Error, Result, ServerKeys};
 use bytes::Bytes;
 use rose_core::udp::canonical_address;
@@ -121,6 +123,16 @@ pub struct BudServerConfig {
     pub response_padding: u16,
     /// Size of the transport's replay cache.
     pub replay_cache_capacity: usize,
+    /// Whether each listener begins with the start-up quarantine; see
+    /// [`BudListenerConfig::startup_quarantine`]. Not in the HTTP/3 appearance, which
+    /// has no replay cache to lose.
+    pub startup_quarantine: bool,
+    /// See [`BudListenerConfig::replay_cache_per_user`]. At least 1.
+    pub replay_cache_per_user: usize,
+    /// See [`BudListenerConfig::handshakes_per_user`]. At least 1. It bounds the
+    /// connections of one user that are half open at a time only while
+    /// [`BudServerConfig::handshake_timeout`] is less than five minutes.
+    pub handshakes_per_user: usize,
 }
 
 impl BudServerConfig {
@@ -160,6 +172,9 @@ impl BudServerConfig {
             max_udp_sessions: 256,
             response_padding: 0,
             replay_cache_capacity: 1 << 18,
+            startup_quarantine: false,
+            replay_cache_per_user: DEFAULT_REPLAY_CACHE_PER_USER,
+            handshakes_per_user: DEFAULT_HANDSHAKES_PER_USER,
         }
     }
 
@@ -206,6 +221,24 @@ impl BudServerConfig {
 
     pub fn with_quic_advice(mut self, advice: QuicPolicy) -> Self {
         self.quic_advice = advice;
+        self
+    }
+
+    /// Sets [`BudServerConfig::startup_quarantine`].
+    pub fn with_startup_quarantine(mut self, quarantine: bool) -> Self {
+        self.startup_quarantine = quarantine;
+        self
+    }
+
+    /// Sets [`BudServerConfig::replay_cache_per_user`].
+    pub fn with_replay_cache_per_user(mut self, entries: usize) -> Self {
+        self.replay_cache_per_user = entries;
+        self
+    }
+
+    /// Sets [`BudServerConfig::handshakes_per_user`].
+    pub fn with_handshakes_per_user(mut self, handshakes: usize) -> Self {
+        self.handshakes_per_user = handshakes;
         self
     }
 }
@@ -314,8 +347,17 @@ impl<D: Dialer + 'static> BudServer<D> {
             }
             h3.validate()?;
         }
+        // The limits of the replay cache mean nothing in the HTTP/3 appearance, and
+        // are not looked at there.
+        if matches!(config.appearance, ServerAppearance::Stealth)
+            && (config.replay_cache_per_user == 0 || config.handshakes_per_user == 0)
+        {
+            return Err(Error::Config(
+                "replay_cache_per_user and handshakes_per_user must be non-zero",
+            ));
+        }
         // Now rather than when the first listener is bound.
-        crate::listener::build_user_table(config.users.clone(), &config.keys.public_key())?;
+        crate::users::validate(&config.users, &config.keys.public_key())?;
         if config.listen_ports().len() > MAX_LISTEN_PORTS {
             return Err(Error::Config(
                 "more than 1024 listening ports; for a larger set listen on one port and \
@@ -339,9 +381,13 @@ impl<D: Dialer + 'static> BudServer<D> {
     /// server public key: see [`BudListener::set_users`] on what that means when the
     /// user is removed for being no longer trusted.
     pub fn update_users(&self, users: Vec<BudUser>) -> Result<()> {
-        // Checked before any listener gets them: without a listener nothing else
-        // would, until the next one is bound.
-        crate::listener::build_user_table(users.clone(), &self.inner.config.keys.public_key())?;
+        // Built, and so checked, before any listener gets it, and before the lock
+        // is taken: a table of many users takes a while, and binding waits for that
+        // lock. Every listener of the server has its key, and takes the same table.
+        let index = Arc::new(UserIndex::build(
+            users.clone(),
+            &self.inner.config.keys.public_key(),
+        )?);
         let mut listeners = self
             .inner
             .listeners
@@ -349,7 +395,7 @@ impl<D: Dialer + 'static> BudServer<D> {
             .unwrap_or_else(|e| e.into_inner());
         listeners.retain(|listener| listener.strong_count() > 0);
         for listener in listeners.iter().filter_map(Weak::upgrade) {
-            listener.set_users(users.clone())?;
+            listener.set_index(index.clone());
         }
         *self.inner.users.write().unwrap_or_else(|e| e.into_inner()) = users;
         Ok(())
@@ -393,6 +439,9 @@ impl<D: Dialer + 'static> BudServer<D> {
         listener.settings = ServerSettings::Static(self.settings().encode());
         listener.accept_zero_rtt = config.accept_zero_rtt;
         listener.replay_cache_capacity = config.replay_cache_capacity;
+        listener.startup_quarantine = config.startup_quarantine;
+        listener.replay_cache_per_user = config.replay_cache_per_user;
+        listener.handshakes_per_user = config.handshakes_per_user;
         if config.congestion == CongestionControl::Brutal {
             let server_limit = config.max_send_rate;
             let selector: CongestionSelector = Arc::new(move |user, client_hello| {
@@ -732,8 +781,13 @@ impl<D: Dialer + 'static> BudServer<D> {
             total.flights_replayed += stats.flights_replayed;
             total.flights_unauthenticated += stats.flights_unauthenticated;
             total.flights_overflow += stats.flights_overflow;
+            total.flights_over_quota += stats.flights_over_quota;
+            total.flights_quarantined += stats.flights_quarantined;
             total.incoming_ignored += stats.incoming_ignored;
             total.replay_cache_entries += stats.replay_cache_entries;
+            total.replay_cache_users += stats.replay_cache_users;
+            total.quarantined += stats.quarantined;
+            total.quarantine_reanchors += stats.quarantine_reanchors;
             total.ports += stats.ports;
             total.reply_ports += stats.reply_ports;
             total.reply_ports_evicted += stats.reply_ports_evicted;

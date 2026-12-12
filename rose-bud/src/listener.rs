@@ -6,29 +6,30 @@ use crate::config::{
 };
 use crate::congestion::{AckWitness, ClosePass, PathKick};
 use crate::crypto;
-use crate::flight::{Flight, INITIAL_DCID_LEN, Record, ReplayCache, Seen, Verified};
-use crate::keys::{Deployment, ServerKeys, ServerPublicKey, UID_LEN, UserKey};
+use crate::flight::{Flight, INITIAL_DCID_LEN, Inserted, Record, ReplayCache, Seen, Verified};
+use crate::keys::{Deployment, ServerKeys, UserKey};
 use crate::mask::{Mask, Shape};
-use crate::noise::{self, Message1, ServerHandshake};
+use crate::noise::{self, Binding, Message1, ServerHandshake};
 use crate::packet::{self, BudCipher};
 use crate::ports::PortSet;
-use crate::session::{ResetKey, ServerCrypto, TokenKey, decode_payload, unix_now};
+use crate::quarantine::{Clock, Gate, Quarantine};
+use crate::session::{ResetKey, ServerCrypto, TokenKey, decode_payload, unix_seconds_u64};
 use crate::socket::{
     Admission, Admit, BudSocket, REPLY_PORTS_CAPACITY, ReplyPorts, SocketCounters,
 };
+use crate::users::UserIndex;
 use crate::wire::{FIXED_BIT, LongHeader, LongType, first_flight_crypto};
 use crate::{Error, Result};
 use quinn::congestion::ControllerFactory;
 use quinn::{Endpoint, EndpointConfig, VarInt};
 use quinn_proto::Side;
 use quinn_proto::transport_parameters::TransportParameters;
-use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -127,7 +128,10 @@ pub struct BudListenerConfig {
     /// The appearance of the server. In the HTTP/3 appearance, 0-RTT data, the replay
     /// cache and listening on several ports do not exist, and
     /// [`BudListenerConfig::accept_zero_rtt`],
-    /// [`BudListenerConfig::replay_cache_capacity`] and
+    /// [`BudListenerConfig::replay_cache_capacity`],
+    /// [`BudListenerConfig::startup_quarantine`],
+    /// [`BudListenerConfig::replay_cache_per_user`],
+    /// [`BudListenerConfig::handshakes_per_user`] and
     /// [`BudListenerConfig::reply_ports_capacity`] say nothing.
     pub appearance: ServerAppearance,
     /// The server's static key pair.
@@ -153,6 +157,43 @@ pub struct BudListenerConfig {
     /// when their connections are not made (somebody with a user's key who sends
     /// first flights faster than connections are accepted).
     pub accept_backlog: usize,
+    /// Whether the listener begins with the start-up quarantine: for
+    /// [`STARTUP_QUARANTINE`](crate::STARTUP_QUARANTINE) after it was made, on the
+    /// monotonic clock and on the wall clock both, it takes no new connection, and
+    /// after that only first flights whose timestamps are later than anything a
+    /// process before it can have accepted. That is what keeps first flights the
+    /// server took before it last started from being taken again: the replay cache
+    /// lives in memory and begins empty. The price is that every start, restart and
+    /// upgrade leaves the server deaf to new connections for four minutes at
+    /// least; without it a replayed first flight makes the server dial the
+    /// destination of the flight once more and forward nothing (section 9 of
+    /// `PROTOCOL.md`).
+    ///
+    /// A wall clock that reads more than an hour before the time it read at the
+    /// start (an RTC that ran fast, set right since) moves the quarantine's
+    /// reference down to it, so that the server does not stay shut until the clock
+    /// catches up; [`BudStats::quarantine_reanchors`] counts it. That assumes the
+    /// process before ran on a clock that was not ahead of the corrected one.
+    pub startup_quarantine: bool,
+    /// The most entries one user (one user key) has in the replay cache at a time.
+    /// While a user has this many, the user's new connection attempts are dropped,
+    /// and counted in [`BudStats::flights_over_quota`]. A flight counts from the
+    /// moment it is verified and recorded until its entry expires, five minutes on
+    /// a clock that runs forward at least: an expired entry is let go, with the
+    /// user id it holds, when the next first flight is recorded. At least 1; above
+    /// [`BudListenerConfig::replay_cache_capacity`] it is that. A limit of one user
+    /// reserves nothing for the others: the flights of enough users still fill the
+    /// cache.
+    pub replay_cache_per_user: usize,
+    /// The most handshakes one user has in flight at a time: verified first flights
+    /// that wait to be accepted or whose handshake runs. While a user has this many,
+    /// the user's new connection attempts are dropped, and counted in
+    /// [`BudStats::flights_over_quota`]. At least 1; above
+    /// [`BudListenerConfig::replay_cache_per_user`] it is that. A handshake stops
+    /// counting when it completes or fails, or when its entry expires: with a
+    /// [`BudServer`](crate::BudServer) whose handshake timeout is five minutes or
+    /// more, a connection that never confirms may stay half open after that.
+    pub handshakes_per_user: usize,
     /// Per-connection choice of the congestion controller; see [`CongestionSelector`].
     pub congestion_selector: Option<CongestionSelector>,
     /// A listener on several ports remembers for this many client addresses which port
@@ -177,6 +218,9 @@ impl fmt::Debug for BudListenerConfig {
             .field("accept_zero_rtt", &self.accept_zero_rtt)
             .field("replay_cache_capacity", &self.replay_cache_capacity)
             .field("accept_backlog", &self.accept_backlog)
+            .field("startup_quarantine", &self.startup_quarantine)
+            .field("replay_cache_per_user", &self.replay_cache_per_user)
+            .field("handshakes_per_user", &self.handshakes_per_user)
             .field("congestion_selector", &self.congestion_selector.is_some())
             .field("reply_ports_capacity", &self.reply_ports_capacity)
             .finish()
@@ -194,11 +238,19 @@ impl BudListenerConfig {
             accept_zero_rtt: true,
             replay_cache_capacity: 1 << 18,
             accept_backlog: 1024,
+            startup_quarantine: false,
+            replay_cache_per_user: DEFAULT_REPLAY_CACHE_PER_USER,
+            handshakes_per_user: DEFAULT_HANDSHAKES_PER_USER,
             congestion_selector: None,
             reply_ports_capacity: REPLY_PORTS_CAPACITY,
         }
     }
 }
+
+/// The default of [`BudListenerConfig::replay_cache_per_user`].
+pub(crate) const DEFAULT_REPLAY_CACHE_PER_USER: usize = 1024;
+/// The default of [`BudListenerConfig::handshakes_per_user`].
+pub(crate) const DEFAULT_HANDSHAKES_PER_USER: usize = 64;
 
 /// The most UDP ports one listener binds. A larger set is served by one port and a
 /// redirect rule of the firewall.
@@ -227,20 +279,41 @@ pub struct BudStats {
     /// First flights rejected because of their timestamp.
     pub flights_stale: u64,
     /// First flights rejected as replays: seen before, and not the retransmission of a
-    /// handshake that is still in progress from the address it began at.
+    /// handshake that is still in progress from the address it began at; also a
+    /// flight verified at the same time as a copy of it, or one under a connection
+    /// id that is on record already.
     pub flights_replayed: u64,
     /// First flights rejected because the hint, the user id or the user key was wrong.
     pub flights_unauthenticated: u64,
     /// First flights dropped because the replay cache was full, or because too many
     /// verified flights waited for their connection.
     pub flights_overflow: u64,
+    /// First flights of a user dropped because the user had as many entries in the
+    /// replay cache, or as many handshakes in flight, as one user may have
+    /// ([`BudListenerConfig::replay_cache_per_user`],
+    /// [`BudListenerConfig::handshakes_per_user`]).
+    pub flights_over_quota: u64,
+    /// First flights dropped by the start-up quarantine: while it ran, and after it
+    /// those whose timestamp was below what a process before this one can have
+    /// accepted ([`BudListenerConfig::startup_quarantine`]).
+    pub flights_quarantined: u64,
     /// Connections QUIC offered that the accept loop ignored without a reply because no
     /// verified first flight stands behind them. This happens for Initial packets that
     /// are addressed to a connection id of a connection that no longer exists (late
     /// retransmissions, replays): quinn offers them before it has authenticated them.
     pub incoming_ignored: u64,
-    /// Entries currently held by the replay cache.
+    /// Entries currently held by the replay cache. Expired entries go when the next
+    /// first flight is recorded, so until then they are counted here as well.
     pub replay_cache_entries: u64,
+    /// Users with entries in the replay cache, counted as
+    /// [`BudStats::replay_cache_entries`] are.
+    pub replay_cache_users: u64,
+    /// 1 while the start-up quarantine runs, 0 otherwise. Summed over listeners: the
+    /// listeners whose quarantine runs.
+    pub quarantined: u64,
+    /// Times the start-up quarantine moved its reference down to a wall clock that
+    /// read more than an hour before it ([`BudListenerConfig::startup_quarantine`]).
+    pub quarantine_reanchors: u64,
     /// UDP ports the listener serves.
     pub ports: u64,
     /// Client addresses currently answered from a port other than the first.
@@ -287,27 +360,9 @@ struct FilterCounters {
     replayed: AtomicU64,
     unauthenticated: AtomicU64,
     overflow: AtomicU64,
+    over_quota: AtomicU64,
+    quarantined: AtomicU64,
     ignored: AtomicU64,
-}
-
-type UserTable = HashMap<[u8; UID_LEN], Arc<BudUser>>;
-
-/// The users by their id, which belongs to this server's key (`server_public`).
-pub(crate) fn build_user_table(
-    users: Vec<BudUser>,
-    server_public: &ServerPublicKey,
-) -> Result<UserTable> {
-    if users.is_empty() {
-        return Err(Error::MissingUsers);
-    }
-    let mut table = HashMap::with_capacity(users.len());
-    for user in users {
-        let uid = user.key.uid(server_public);
-        if table.insert(uid, Arc::new(user)).is_some() {
-            return Err(Error::DuplicateUser);
-        }
-    }
-    Ok(table)
 }
 
 /// State shared by the socket filter, the handshake sessions and the accept loop.
@@ -316,7 +371,11 @@ pub(crate) struct ServerShared {
     pub(crate) deployment: Deployment,
     pub(crate) cache: ReplayCache,
     pub(crate) accept_zero_rtt: bool,
-    users: RwLock<UserTable>,
+    /// The users. A lookup takes the table as it is and lets go of the lock before
+    /// anything else; [`BudListener::set_users`] puts a new one in its place.
+    users: RwLock<Arc<UserIndex>>,
+    /// The start-up quarantine, when the listener has one.
+    quarantine: Option<Quarantine>,
     settings: ServerSettings,
     cid: CidAuthenticator,
     /// The key that message 1 of an unknown user id is opened under
@@ -335,12 +394,9 @@ pub(crate) struct ServerShared {
 }
 
 impl ServerShared {
-    fn lookup_user(&self, uid: &[u8; UID_LEN]) -> Option<Arc<BudUser>> {
-        self.users
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(uid)
-            .cloned()
+    /// The user table as it is now.
+    fn users(&self) -> Arc<UserIndex> {
+        self.users.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The checks of section 4.4 for a datagram that would start a new connection, in
@@ -352,19 +408,23 @@ impl ServerShared {
         header: &LongHeader<'_>,
         remote: SocketAddr,
     ) -> Admit {
-        self.admit_first_flight_at(datagram, header, remote, Instant::now(), unix_now())
+        let now = Instant::now();
+        let wall = unix_seconds_u64(SystemTime::now());
+        self.admit_first_flight_at(datagram, header, remote, now, wall)
     }
 
-    /// [`ServerShared::admit_first_flight`] at the time `now`, with `wall` on the
-    /// clock that timestamps are compared with (`None`: that clock gives no time).
+    /// [`ServerShared::admit_first_flight`] at the time `now`, with `wall` seconds on
+    /// the clock that timestamps are compared with (`None`: that clock gives no time).
     fn admit_first_flight_at(
         &self,
         datagram: &[u8],
         header: &LongHeader<'_>,
         remote: SocketAddr,
         now: Instant,
-        wall: Option<u32>,
+        wall: Option<u64>,
     ) -> Admit {
+        // Timestamps are 32 bits on the wire; the replay cache compares with those.
+        let wall32 = wall.map(|wall| wall as u32);
         let counters = &self.counters;
         let malformed = || {
             counters.malformed.fetch_add(1, Ordering::Relaxed);
@@ -395,8 +455,19 @@ impl ServerShared {
 
         // 2. Coarse timestamp. A clock that gives no time (it is set before 1970) lets
         // nobody in: no timestamp can be judged by it.
-        if !wall.is_some_and(|wall| noise::timestamp_fresh(message.timestamp, wall)) {
+        let Some(seconds) =
+            wall.filter(|seconds| noise::timestamp_fresh(message.timestamp, *seconds as u32))
+        else {
             counters.stale.fetch_add(1, Ordering::Relaxed);
+            return Admit::Drop;
+        };
+
+        // 2a. The start-up quarantine. It looks at nothing but the time and the
+        // timestamp, so it costs a flight of a user what it costs anybody's.
+        if let Some(quarantine) = &self.quarantine
+            && quarantine.gate(message.timestamp, seconds) != Gate::Open
+        {
+            counters.quarantined.fetch_add(1, Ordering::Relaxed);
             return Admit::Drop;
         }
 
@@ -427,16 +498,23 @@ impl ServerShared {
 
         // 4. (Retry under load would go here; not implemented.)
 
-        // 5. X25519, hint, user key.
-        let mut user = None;
-        let handshake = ServerHandshake::read(&self.keys, &message, &self.stand_in, |uid| {
-            user = self.lookup_user(uid);
-            user.as_ref().map(|u| u.key.clone())
+        // 5. X25519, hint, user key. The table is taken once, before and outside the
+        // X25519 operation, and the same way for every user id; the key is found
+        // at the same cost whether the id is anybody's (`UserIndex::resolve`), and
+        // the user is only looked at once message 1 has opened under the key.
+        let users = self.users();
+        let binding = Binding::Stealth {
+            timestamp: message.timestamp,
+        };
+        let read = ServerHandshake::read_resolved(&self.keys, &message, binding, |uid| {
+            users.resolve(uid, &self.stand_in)
         });
-        let (Ok(handshake), Some(user)) = (handshake, user) else {
+        let Ok((handshake, index)) = read else {
             counters.unauthenticated.fetch_add(1, Ordering::Relaxed);
             return Admit::Drop;
         };
+        let user = users.user(index).clone();
+        drop(users);
 
         // From here on the sender is a known user. Anything still wrong is dropped just as
         // silently, so that quinn never has a reason to answer with an error.
@@ -483,8 +561,18 @@ impl ServerShared {
                 settings,
             }),
         };
-        if !self.cache.insert(record, now, wall) {
-            counters.overflow.fetch_add(1, Ordering::Relaxed);
+        // 7. The replay cache, which also charges the flight to its user: here, and
+        // nowhere before, once everything above found the flight right.
+        let refused = match self.cache.insert(record, now, wall32) {
+            Inserted::Yes => None,
+            // A flight with a key that is on record: the same flight verified twice
+            // at once, or another flight under a connection id on record.
+            Inserted::Duplicate => Some(&counters.replayed),
+            Inserted::UserQuota | Inserted::UserInFlight => Some(&counters.over_quota),
+            Inserted::Full | Inserted::PendingFull => Some(&counters.overflow),
+        };
+        if let Some(counter) = refused {
+            counter.fetch_add(1, Ordering::Relaxed);
             return Admit::Drop;
         }
         counters.accepted.fetch_add(1, Ordering::Relaxed);
@@ -886,14 +974,26 @@ impl BudListener {
                 "replay_cache_capacity and accept_backlog must be non-zero",
             ));
         }
+        if config.replay_cache_per_user == 0 || config.handshakes_per_user == 0 {
+            return Err(Error::Config(
+                "replay_cache_per_user and handshakes_per_user must be non-zero",
+            ));
+        }
         // Every controller of the endpoint lets the packet of [`BudListener::close`]
         // past a full window.
         let pass = Arc::new(ClosePass::default());
         let mut transport = config.transport.clone();
         transport.congestion = Some(pass.wrap(transport.congestion.take()));
         let transport = Arc::new(transport.build()?);
-        let users = build_user_table(config.users, &config.keys.public_key())?;
+        let users = UserIndex::build(config.users, &config.keys.public_key())?;
         let deployment = Deployment::new(&config.keys.public_key());
+        let quarantine = config.startup_quarantine.then(|| {
+            Quarantine::new(
+                Instant::now(),
+                unix_seconds_u64(SystemTime::now()),
+                Clock::System,
+            )
+        });
         let mask = Mask::new(deployment.mask_key());
         // The connection id key is private to this process and unrelated to the
         // deployment key.
@@ -915,9 +1015,12 @@ impl BudListener {
             cache: ReplayCache::new(
                 config.replay_cache_capacity,
                 config.accept_backlog.saturating_mul(2),
+                config.replay_cache_per_user,
+                config.handshakes_per_user,
             ),
             accept_zero_rtt: config.accept_zero_rtt,
-            users: RwLock::new(users),
+            users: RwLock::new(Arc::new(users)),
+            quarantine,
             settings: config.settings,
             cid: cid.clone(),
             stand_in: Zeroizing::new(crypto::random_array()),
@@ -1015,17 +1118,40 @@ impl BudListener {
     /// In the HTTP/3 appearance the server public key opens nothing on the wire.
     /// What a removed user keeps there is what the user was told: that the server
     /// is one, and its authentication path.
+    ///
+    /// The replay cache keeps the entries of a removed user, which go on blocking
+    /// replays of that user's first flights until they expire, and with them what
+    /// they count against the user.
     pub fn set_users(&self, users: Vec<BudUser>) -> Result<()> {
-        // (One arm in a build without the other appearance.)
-        #[cfg_attr(not(feature = "h3"), allow(clippy::infallible_destructuring_match))]
-        let shared = match &self.flavor {
-            Flavor::Stealth(shared) => shared,
-            #[cfg(feature = "h3")]
-            Flavor::H3(shared) => return shared.set_users(users),
-        };
-        let table = build_user_table(users, &shared.keys.public_key())?;
-        *shared.users.write().unwrap_or_else(|e| e.into_inner()) = table;
+        let index = UserIndex::build(users, &self.server_public_key())?;
+        self.set_index(Arc::new(index));
         Ok(())
+    }
+
+    /// Puts `index` in place of the user table: one built for this listener's key.
+    pub(crate) fn set_index(&self, index: Arc<UserIndex>) {
+        match &self.flavor {
+            Flavor::Stealth(shared) => {
+                // The table given up is wiped as it goes, which takes a while for a
+                // large one: not while the lock keeps lookups waiting.
+                let old = std::mem::replace(
+                    &mut *shared.users.write().unwrap_or_else(|e| e.into_inner()),
+                    index,
+                );
+                drop(old);
+            }
+            #[cfg(feature = "h3")]
+            Flavor::H3(shared) => shared.set_index(index),
+        }
+    }
+
+    /// The listener's server public key.
+    fn server_public_key(&self) -> crate::ServerPublicKey {
+        match &self.flavor {
+            Flavor::Stealth(shared) => shared.keys.public_key(),
+            #[cfg(feature = "h3")]
+            Flavor::H3(shared) => shared.server_public_key(),
+        }
     }
 
     /// A snapshot of the listener's counters.
@@ -1060,6 +1186,8 @@ impl BudListener {
             }
         };
         let filter = &shared.counters;
+        let quarantined = shared.quarantine.as_ref().is_some_and(Quarantine::holds);
+        let (entries, users) = shared.cache.counts();
         BudStats {
             flights_accepted: filter.accepted.load(Ordering::Relaxed),
             flights_malformed: filter.malformed.load(Ordering::Relaxed),
@@ -1067,8 +1195,13 @@ impl BudListener {
             flights_replayed: filter.replayed.load(Ordering::Relaxed),
             flights_unauthenticated: filter.unauthenticated.load(Ordering::Relaxed),
             flights_overflow: filter.overflow.load(Ordering::Relaxed),
+            flights_over_quota: filter.over_quota.load(Ordering::Relaxed),
+            flights_quarantined: filter.quarantined.load(Ordering::Relaxed),
             incoming_ignored: filter.ignored.load(Ordering::Relaxed),
-            replay_cache_entries: shared.cache.len() as u64,
+            replay_cache_entries: entries as u64,
+            replay_cache_users: users as u64,
+            quarantined: u64::from(quarantined),
+            quarantine_reanchors: shared.quarantine.as_ref().map_or(0, Quarantine::reanchors),
             reply_ports: self
                 .socket
                 .replies()
@@ -1400,3 +1533,7 @@ async fn accept_loop(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/listener.rs"]
+mod tests;

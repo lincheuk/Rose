@@ -30,7 +30,15 @@ Options:
   --ack-threshold N         let clients acknowledge once per N + 1 packets (1 to 100,
                             default 10; 1 is every second packet, as QUIC does unasked)
   --no-udp                  do not relay UDP
-  --no-zero-rtt             do not accept requests in the first flight";
+  --no-zero-rtt             do not accept requests in the first flight
+  --startup-quarantine      refuse new connections for at least 241 s after each start,
+                            so that first flights recorded before a restart cannot be
+                            replayed (not with --appearance h3)
+  --replay-cache-per-user N first flights of one user (one user key) the server keeps
+                            on record at a time; more are refused until older ones
+                            expire after 5 minutes (default 1024, at least 1)
+  --handshakes-per-user N   handshakes of one user in progress at a time (default 64,
+                            at least 1; neither with --appearance h3)";
 
 #[cfg(feature = "h3")]
 const H3_USAGE: &str =
@@ -135,12 +143,47 @@ fn parse_rate(text: &str) -> Result<u64, String> {
     Ok(rate)
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, String> {
+/// Parses a limit of one user: a whole number, at least 1.
+fn parse_limit(flag: &str, text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(limit) if limit >= 1 => Ok(limit),
+        _ => Err(format!("{flag}: expected a whole number, at least 1")),
+    }
+}
+
+/// The limits of one user as they apply, each one at most the one it is part of, as
+/// the start of the server reports them: `None` when neither was set.
+fn user_limits(config: &BudServerConfig, set: bool) -> Option<String> {
+    if !set {
+        return None;
+    }
+    let per_user = config
+        .replay_cache_per_user
+        .min(config.replay_cache_capacity);
+    let in_flight = config.handshakes_per_user.min(per_user);
+    let cut = |limit: usize, asked: usize| {
+        if limit < asked {
+            format!(" (cut from {asked})")
+        } else {
+            String::new()
+        }
+    };
+    Some(format!(
+        "per user at most {per_user} first flights on record{} and {in_flight} handshakes in progress{}",
+        cut(per_user, config.replay_cache_per_user),
+        cut(in_flight, config.handshakes_per_user),
+    ))
+}
+
+/// Parses the command line: the configuration, and whether a limit of one user was
+/// set.
+fn parse(mut args: impl Iterator<Item = String>) -> Result<(BudServerConfig, bool), String> {
     let (mut listen, mut hop_ports) = (Endpoint::new("0.0.0.0", 443), None);
     let (mut keys, mut users) = (None, Vec::new());
     let (mut congestion, mut max_send, mut recv) = (CongestionControl::default(), None, 0);
     let (mut udp, mut zero_rtt, mut advice) = (true, true, QuicPolicy::Auto);
-    let mut ack_threshold = None;
+    let (mut ack_threshold, mut quarantine) = (None, false);
+    let (mut per_user, mut in_flight) = (None, None);
     let mut appearance = None::<String>;
     #[cfg(feature = "h3")]
     let mut h3 = H3Flags::default();
@@ -191,6 +234,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
             }
             "--no-udp" => udp = false,
             "--no-zero-rtt" => zero_rtt = false,
+            "--startup-quarantine" => quarantine = true,
+            "--replay-cache-per-user" => per_user = Some(parse_limit(&flag, &value()?)?),
+            "--handshakes-per-user" => in_flight = Some(parse_limit(&flag, &value()?)?),
             "--appearance" => appearance = Some(value()?.to_ascii_lowercase()),
             #[cfg(feature = "h3")]
             "--cert" => h3.cert = Some(value()?),
@@ -233,6 +279,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
             if hop_ports.is_some() {
                 return Err("--appearance h3 listens on one port: one port in --listen".into());
             }
+            if quarantine || per_user.is_some() || in_flight.is_some() {
+                return Err(
+                    "--startup-quarantine, --replay-cache-per-user and --handshakes-per-user \
+                     belong to --appearance stealth"
+                        .into(),
+                );
+            }
             h3.appearance()?
         }
         #[cfg(not(feature = "h3"))]
@@ -249,14 +302,23 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<BudServerConfig, Stri
         .with_recv_rate(recv)
         .with_udp_enabled(udp)
         .with_accept_zero_rtt(zero_rtt)
-        .with_quic_advice(advice);
+        .with_quic_advice(advice)
+        .with_startup_quarantine(quarantine);
+    if let Some(per_user) = per_user {
+        config = config.with_replay_cache_per_user(per_user);
+    }
+    if let Some(in_flight) = in_flight {
+        config = config.with_handshakes_per_user(in_flight);
+    }
     if ack_threshold.is_some() {
         config.transport.ack_eliciting_threshold = ack_threshold;
     }
-    Ok(config)
+    Ok((config, per_user.is_some() || in_flight.is_some()))
 }
 
-async fn run(config: BudServerConfig) -> Result<(), String> {
+async fn run(config: BudServerConfig, limits_set: bool) -> Result<(), String> {
+    let quarantine = config.startup_quarantine;
+    let limits = user_limits(&config, limits_set);
     #[cfg(feature = "h3")]
     let pin = match &config.appearance {
         rose_bud::ServerAppearance::H3(h3) => h3.tls.certificate_chain.first().map(|leaf| {
@@ -283,6 +345,12 @@ async fn run(config: BudServerConfig) -> Result<(), String> {
             listener.local_addr(),
             ports - 1
         ),
+    }
+    if let Some(limits) = limits {
+        eprintln!("bud-server: {limits}");
+    }
+    if quarantine {
+        eprintln!("bud-server: start-up quarantine, new connections refused for at least 241 s");
     }
     // On SIGINT and SIGTERM every connection is closed with a CONNECTION_CLOSE, so that
     // clients open a new one at once instead of sending into the void until they give
@@ -326,8 +394,8 @@ fn main() -> ExitCode {
         println!("{}", usage());
         return ExitCode::SUCCESS;
     }
-    let config = match parse(args) {
-        Ok(config) => config,
+    let (config, limits_set) = match parse(args) {
+        Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("bud-server: {error}\n\n{}", usage());
             return ExitCode::from(2);
@@ -343,7 +411,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(config)) {
+    match runtime.block_on(run(config, limits_set)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("bud-server: {error}");

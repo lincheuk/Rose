@@ -57,6 +57,13 @@ pub(crate) fn unix_now() -> Option<u32> {
     unix_seconds(SystemTime::now())
 }
 
+/// `time` in seconds since the Unix epoch, whole: what [`unix_seconds`] truncates.
+pub(crate) fn unix_seconds_u64(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_secs())
+}
+
 /// Handshake results, available from [`quinn::Connection::handshake_data`] by downcasting.
 #[derive(Clone, Debug)]
 pub struct BudHandshakeData {

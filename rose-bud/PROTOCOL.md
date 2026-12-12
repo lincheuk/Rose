@@ -524,7 +524,9 @@ In order; any failure drops the datagram:
    well-formed message 1 (section 4.2), nothing less and nothing more.
 3. `ts` is within the window (section 4.5). A server whose own clock cannot be read
    as a time since the Unix epoch drops every first flight; it MUST NOT take a made-up
-   time (zero, say) in its place.
+   time (zero, say) in its place. A server with a start-up quarantine (section 9)
+   drops every first flight while the quarantine runs, and after it every one whose
+   `ts` is below its floor.
 4. Replay check (section 9), by `e_c`:
    * unknown: continue with step 5;
    * known with the same destination connection id, handshake still in progress, from
@@ -537,8 +539,9 @@ In order; any failure drops the datagram:
 6. `flags` names a known AEAD; the transport parameters parse and satisfy section 4.2;
    the client hello is at most 512 bytes; the server settings for this connection are
    at most 512 bytes.
-7. Record the flight (section 9). If it cannot be recorded (the table is full, or too
-   many recorded flights are still waiting for their connection), drop.
+7. Record the flight (section 9). If it cannot be recorded (its user has as many
+   entries, or as many handshakes in flight, as one user may have; the table is full;
+   or too many recorded flights are still waiting for their connection), drop.
 
 Steps 1 to 4 need no public-key operation. Step 2 fails for everybody who does not
 know `S_pub`.
@@ -769,7 +772,30 @@ again. (A `ts` ahead of the clock stays as well: it is acceptable for a while ye
 
 When the table is full, new first flights are dropped until entries expire.
 
-A server that loses the table (a restart) can be made to accept a replayed first flight
+Each entry counts against the user whose key opened its message 1, from step 7 of
+section 8.1 until the entry expires. A user has at most so many entries (this
+implementation: `replay_cache_per_user`, 1024 by default, at most the capacity of the
+table), and at most so many of them pending or active (`handshakes_per_user`, 64 by
+default, at most the user's entries). A first flight of a user at either limit is
+dropped in step 7, before the limits of the whole table are looked at: the flights of
+other users are not refused on its account. A flight is charged in step 7 and nowhere
+else, so a datagram that fails an earlier step, a forged `sealed1` among them, costs
+no user anything, and QUIC's retransmissions of a recorded flight (step 4) are not
+charged again. The counts of a removed user go as that user's entries expire. A user
+here is a user key within one listener: clients that share a key share its limits.
+With the defaults one user holds at most 1024 of the 262144 entries of the table: it
+takes the flights of 256 users to fill it. The limits keep one user from filling the
+table for everybody else; they reserve nothing for anybody, and the flights of enough
+users still fill it. A user who starts more than about 3.4 connections a second for
+300 seconds is refused until entries expire; connections already made are not
+affected.
+
+An entry, and the user id it holds, is forgotten lazily: in this implementation when
+the next first flight is recorded after its time is over. The 300 seconds are a least
+time, not a time by which the entry is erased.
+
+A server that loses the table (a restart) and has no start-up quarantine can be made
+to accept a replayed first flight
 for as long as its timestamp is within the window, and to process the 0-RTT data that
 came with it. That is up to 240 seconds after the flight was first sent: a client whose
 clock is 120 seconds ahead sends a flight that stays acceptable for 240 seconds. The
@@ -787,6 +813,29 @@ a connection that sends nothing and is closed when the confirmation fails to arr
 (`handshake_timeout`, 10 seconds by default). The replaying party learns nothing: what
 the destination says goes out encrypted under keys it does not have, and no more of it
 than the amplification limit of section 8 allows.
+
+A server can close that gap with a start-up quarantine (this implementation:
+`startup_quarantine`, off by default). From its start it drops every first flight
+that passes step 3 of section 8.1 until both of these hold: 241 seconds (two windows
+and a second) have passed on a clock that cannot be set, and its clock of the day
+reads at least 241 seconds past what it read at the start (the anchor). From then on
+it also drops every first flight whose `ts` is below the anchor plus 121 seconds (the
+floor). A flight the process before accepted had a `ts` at most 120 seconds past the
+clock of that process, which ran no later than the anchor: the flight is below the
+floor, and on a clock that runs forward outside the window by the time the quarantine
+ends. The quarantine ends once and does not begin again; the floor is what holds when
+the clock of the day is set back after it. Every decision is taken on readings of both
+clocks taken for it, under one lock. The cost is that every start, restart and upgrade
+leaves the server without new connections for four minutes at least.
+
+A clock of the day that reads more than 3600 seconds before the anchor (a real-time
+clock that ran fast and has been set right since) moves the anchor down to its
+reading while the quarantine runs, and the floor down to its reading less 120 seconds
+after it, so that the server does not stay closed until the clock catches up. That
+assumes that the process before ran on a clock no later than the corrected one. A
+floor that comes down still stands above every flight of the process before: the
+quarantine ended after 241 seconds on the clock that cannot be set, so a clock of the
+day that is right reads at least that much past the start.
 
 ## 10. Security considerations
 
@@ -1026,6 +1075,10 @@ than the amplification limit of section 8 allows.
 | replay table entry lifetime | 300 s, and until `ts` is 120 s behind the clock |
 | replay table: a flight waits for its connection | 15 s |
 | replay table: flights that wait at a time | twice the accept backlog (this implementation; 2048 by default) |
+| replay table: entries of one user | 1024 by default (this implementation) |
+| replay table: handshakes of one user in flight | 64 by default (this implementation) |
+| start-up quarantine | 241 s on both clocks, then `ts` at least the anchor plus 121 s (when enabled) |
+| start-up quarantine: anchor or floor moves down for a clock behind it by | more than 3600 s |
 | user secret | at least 16 bytes |
 | `sealed1`, `sealed2` | 16 to 1040 bytes |
 | server transport parameters | at most 509 bytes |
@@ -1059,13 +1112,25 @@ Not implemented in this crate:
   straight to the X25519 step for a first flight that passed steps 1 to 4, and a client
   whose clock is off by more than 120 seconds cannot connect.
 * **Replay table persistence and sharing.** The table lives in memory, per listener.
-  It is not written to disk on shutdown, not shared between processes or servers, and
-  there is no start-up quarantine: after a restart, first flights recorded in the last
-  240 seconds can be replayed (section 9). Deployments that run several listeners with
-  the same server key have the same exposure between listeners.
-* **Per-user quota in the replay table.** One user can fill the table (default
-  capacity 262144 entries) and so keep others from connecting until entries expire.
-  There is no fallback to "accept without 0-RTT".
+  It is not written to disk on shutdown, and not shared between processes or servers.
+  The start-up quarantine of section 9 is off by default: without it, first flights
+  recorded in the last 240 seconds before a restart can be replayed after it. With it
+  these cases remain: a clock of the day that was set back between the process
+  before and the start, by any amount, leaves the anchor and the floor that much too
+  low, and flights of the process before that are fresh on the wrong clock pass while
+  it stays wrong; a clock that was right, is set back by more than 3600 seconds during
+  or after the quarantine (which moves the anchor or the floor down to it) and is then
+  set forward to near the time of the restart again is taken for a fast clock that
+  was set right; and deployments that run several
+  listeners with the same server key, or start a new process while the old one still
+  runs, have the exposure between listeners that the quarantine does nothing about.
+  Only a table or a high-water mark of the clock that outlives the process would close
+  these.
+* **Fallback for a full share of the replay table.** Each user has a share of the
+  table (section 9), counted per user key: whoever holds a user's key can use that
+  user's share up, from any source address, and no other user's. The user is then
+  refused until entries expire; there is no fallback to "accept without 0-RTT", nor
+  for a table that is full.
 * **Deployment profile and traffic shaping** (first-datagram length buckets, padding
   buckets for the first packets, keep-alive jitter derived from `DK`). The only
   shaping is the per-packet padding jitter of section 6. The first datagram is padded
