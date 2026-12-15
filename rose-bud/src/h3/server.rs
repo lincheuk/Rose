@@ -820,14 +820,22 @@ impl Session {
 
     /// Whether the request authenticates the connection.
     ///
-    /// Every request that comes here costs the same, one reading of a message 1,
-    /// with its X25519 operation: the body when it is the first such request of the
+    /// Every request that comes here costs one reading of a message 1, with its
+    /// X25519 operation: the body when it is the first such request of the
     /// connection and can be a message 1, the listener's stand-in otherwise. What
     /// decides is put together after the reading, and none of it ends the reading
     /// early: that the message opened for a user, that it was the first attempt, the
-    /// fields that have to be zero, the path, the method. So neither the path of a
-    /// request nor its place among the requests of a connection shows in the time
-    /// the answer takes, and the answer to everything that fails is one and the same.
+    /// fields that have to be zero, the path, the method. So the path of a request
+    /// does not show in the time the answer takes, and the answer to everything that
+    /// fails is one and the same.
+    ///
+    /// The place of a request among the requests of a connection does not show to
+    /// anybody without the server public key. A body made with that key opens its
+    /// hint and goes on to the lookup and `sealed1`, where the stand-in stops at the
+    /// hint, so the first request with such a body takes a few microseconds longer
+    /// than the requests after it: whoever holds the key and no user key can tell
+    /// from it whether this server holds the private key (`PROTOCOL.md`, section
+    /// 19.4).
     async fn authenticate(&self, received: &Received) -> Verdict {
         let shared = &self.shared;
         let first = !self.attempted.swap(true, Ordering::AcqRel);

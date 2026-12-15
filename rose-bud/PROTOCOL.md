@@ -823,12 +823,46 @@ than the amplification limit of section 8 allows.
   the holder of `S_priv` reads.
 * **Identity hiding** rests on `S_priv` alone: with `S_priv`, recorded `hint`s reveal
   which user made which connection. `UK` and the traffic stay protected by the
-  ephemeral keys.
+  ephemeral keys. It also rests on lengths. Nothing pads the client hello in
+  `payload1` or the server settings in `payload2`, so their lengths are part of the
+  lengths of message 1 and message 2: in the HTTP/3 appearance, of the request body
+  and the response body (section 19.3); in the other, the padding of the first
+  datagrams to 1200 bytes hides a difference only where it does not change what goes
+  into those datagrams, which nothing here promises. Where the client hellos of users
+  differ in length, or the server answers users with settings of different length,
+  those lengths can tell users apart to anybody who watches, without `S_priv`. A
+  deployment that relies on identity hiding MUST therefore give the clients of all
+  users client hellos of one length, and a server that computes its settings per
+  connection (`ServerSettings::Dynamic` in this implementation) SHOULD return
+  settings of one length for every user. This implementation's server sends the
+  same settings to every connection; the proxy layer encodes a client's receive
+  rate in the hello (section 13) as a varint, so clients configured with rates of
+  different size send hellos of different length.
 * **Forward secrecy** starts with message 2. 0-RTT data is protected by `early_secret`,
   which someone holding both `S_priv` and `UK` can recompute from a recording.
 * **Server authentication.** Only the holder of `S_priv` and `UK` can produce a
   message 2 that the client accepts. **Client authentication** is possession of `UK`;
   users cannot read or impersonate each other.
+* **Several listeners with one server key.** Each listener keeps its own replay
+  table; the ports of one listener with a port set (section 8.3) share it. Where
+  several listeners (separate processes, separate listeners on different ports, or
+  separate hosts) hold the same `S_priv`, a first flight accepted by one of them can
+  be replayed to another for as long as its timestamp is within the window, exactly
+  as after a restart (section 9): the other listener processes the 0-RTT data that
+  came with it and, in this implementation, dials the destination of a TCP relay
+  request once more. At most one listener completes the handshake of a given first
+  flight, since completing it needs the client's ephemeral key; a copy replayed to
+  any other listener never completes. Keys of handshake and application data, the
+  authentication of both ends, and everything the server holds back until
+  confirmation (sections 4.6 and 9) are not affected. A deployment that runs several
+  listeners with one server key MUST therefore accept this exposure for 0-RTT data
+  and early dials, or refuse 0-RTT on all of them, or give each listener its own
+  server key. With 0-RTT refused, a replayed first flight still passes section 8.1
+  at another listener, is answered with message 2 and holds a place among the
+  connections that have not completed their handshake, for at most
+  `handshake_timeout`, but carries no data and causes no dial. A start-up
+  quarantine does not close this exposure: it covers a listener that lost its
+  table, not listeners that run side by side.
 * **Silence has two exceptions inherited from QUIC**: a valid packet of an established
   connection arriving from a new address makes the server send a path challenge to
   that address (connection migration), in a datagram of 1200 bytes; and an
@@ -2060,9 +2094,10 @@ whose body is not a message 2 that opens as a failed connection.
 ### 19.4 What a server does with a request
 
 A server answers a GET or HEAD from the site (section 19.7). Every other request is
-a candidate for authentication, and all of them are treated alike, so that neither
-the path nor the place of a request among the requests of its connection shows in
-what the server does or how long it takes:
+a candidate for authentication, and all of them are treated alike, so that the path
+of a request does not show in what the server does or how long it takes, and,
+to anybody without the server public key, neither does the place of a request among
+the requests of its connection (what a holder of that key sees follows the steps):
 
 1. The request is read to its end, or until its body passes 16384 bytes (then the
    rest is not waited for: `STOP_SENDING` with `H3_NO_ERROR`).
@@ -2084,11 +2119,24 @@ what the server does or how long it takes:
    key, a wrong path, another method, a second attempt, a body that is no message 1
    and no body at all. The connection goes on as a visitor's.
 
-So a connection has one attempt, and an attempt costs the server the same whether
-or not it could succeed. A server that cannot take the tunnel now (the application
-has not accepted earlier ones, or the connection has been told GOAWAY, section
-19.6) answers `503` to a request that authenticated; this is the one answer only a
-user can get besides `200`.
+The reading of step 2 does not take the same time for every message 1. One whose
+`hint` opens goes on to the lookup, `kdf3` with the user key or the stand-in key, and
+the attempt to open `sealed1`; one whose `hint` does not open stops there (section
+4.2). The `hint` of the stand-in message does not open, so every request after the
+first stops at the `hint`, and so does a first request whose body was not made with
+`S_pub`. A first request whose body is a message 1 made with `S_pub` for this
+connection takes a few microseconds longer than the requests after it. Only the
+client of a connection can send such a body, since it is bound to `ekm` (section
+19.3), and the path does not enter into it: a message 1 is made for the path of the
+request that carries it, whatever that path is. But whoever holds `S_pub` and no
+user key can tell, from the time the first request takes on a connection opened for
+the purpose, whether the server holds the matching private key (section 19.10).
+
+So a connection has one attempt, and an attempt made with `S_pub` costs the server
+the same whether or not it could succeed. A server that cannot take the tunnel now
+(the application has not accepted earlier ones, or the connection has been told
+GOAWAY, section 19.6) answers `503` to a request that authenticated; this is the one
+answer only a user can get besides `200`.
 
 ### 19.5 From a request to a tunnel
 
@@ -2237,9 +2285,12 @@ Each connection is a full handshake, never resumed.
 
 **To somebody who connects.** The server is a web site: it serves its files over
 HTTP/3 and HTTPS, sends Retry and refusals under load, and answers every request
-that is no GET or HEAD the same way in the same time, whatever its path. Without a
-user key, nothing distinguishes `auth_path` from any other path, and nothing
-distinguishes this server from the same web server without a tunnel. It is not
+that is no GET or HEAD the same way, whatever its path, and in the same time to
+anybody without the server's public key. Without a user key, nothing distinguishes
+`auth_path` from any other path. Without the server's public key as well, nothing
+distinguishes this server from the same web server without a tunnel; with that key
+alone, the time of the first such request on a connection tells whether the server
+holds the matching private key (section 19.4), though still not `auth_path`. It is not
 indistinguishable from *another* web server: the SETTINGS, the static-only QPACK,
 the set of response fields, the error pages, HTTP/1.1 without HTTP/2 on TCP and the
 limits of section 19.6 are those of this implementation, and whoever catalogues

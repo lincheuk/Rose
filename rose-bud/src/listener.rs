@@ -69,6 +69,10 @@ impl BudUser {
 
 /// Produces the server settings for one connection from the authenticated user and the
 /// client hello.
+///
+/// The result should have the same length for every user: nothing pads it, and a
+/// length that depends on the user shows in the length of message 2 to anybody who
+/// watches (`PROTOCOL.md`, section 10, identity hiding).
 pub type SettingsProvider = Arc<dyn Fn(&BudUser, &[u8]) -> Vec<u8> + Send + Sync>;
 
 /// Chooses the congestion controller of one connection from the authenticated user and
@@ -93,6 +97,11 @@ pub enum ServerSettings {
     ///
     /// The function runs on the endpoint's receive path and must return quickly. A result
     /// longer than [`MAX_SERVER_SETTINGS`] makes the server drop the connection attempt.
+    ///
+    /// Settings are sent as they are, without padding. Where their length differs
+    /// between users, the length of message 2 can tell users apart without the server's
+    /// private key, so a deployment that relies on identity hiding should return
+    /// settings of one length for every user (`PROTOCOL.md`, section 10).
     Dynamic(SettingsProvider),
 }
 
