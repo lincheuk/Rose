@@ -1817,32 +1817,80 @@ of it is dropped instead of half, the goodput is the path's (46 to 50 Mbit/s), a
 the bound.
 
 What bounds such a sender is the receiver's flow control, so the receive windows
-towards a declared rate are smaller than otherwise: 8 MiB per stream and 20 MiB per
-connection, the values of Hysteria, instead of 16 and 128 MiB. A client uses them
-when it declares a receive rate, a server when its controller is Brutal (it is not
-told which controller a client sends with). Every lost packet leaves a hole in a
-stream until its retransmission arrives, and data behind a hole counts against the
-window without being read. A sender that loses a tenth of its packets and does not
-slow down therefore uses a window up; with 8 MiB it then waits for the receiver and
-the queue at the bottleneck gets room. Measured with a rate declared at the link's
-100 Mbit/s and a round trip of 150 ms: 1 % of the packets dropped at the bottleneck
-instead of 10 %, datagrams in the same tunnel 15 to 35 ms faster and 1 % of them lost
-instead of 5 to 8 %, the same goodput. At 30 ms the windows are not reached and
-change nothing.
+towards a declared rate are smaller per stream than otherwise: 4 MiB per stream and
+32 MiB per connection (`DECLARED_RATE_STREAM_RECEIVE_WINDOW`,
+`DECLARED_RATE_RECEIVE_WINDOW`), instead of 16 and 128 MiB. A client uses them when it
+declares a receive rate, a server when its controller is Brutal (it is not told which
+controller a client sends with); lowering takes the per-field minimum with the
+configured windows (so a caller that sets a 20 MiB connection window gets 4 and 20 MiB,
+headroom 4).
 
-With the larger windows there is a second effect, which is why the smaller ones are
-not left to choice: the QUIC library keeps at most 1024 separate pieces of a stream
-that wait for a hole to be filled, and closes the connection with an internal error
-("too many gaps in stream buffer") when one more arrives. At 100 Mbit/s, 150 ms and
-a declared rate at the link's, 5 of 12 downloads ended that way after 18 to 22
-seconds with 16 MiB per stream, none of 30 with 8 MiB. (The count of pieces grows
-with what waits behind a hole, not only with the holes: pieces that were merged once
-are not merged again with what later fills the holes between them.) Windows set by hand
-(the fields of `BudTransport` with
+This raises Brutal's shared upload `STREAM` flow-control credit headroom without
+relaxing per-stream gap bounds. Every stream whose reader stopped holds up to one
+stream window of connection credit, and quinn announces new connection credit in steps
+of `floor(W / 8)`, leaving `floor((W - floor(W / 8)) / w)` stalled upload streams
+before shared upload `STREAM` credit is exhausted: seven with 4 and 32 MiB (matching
+the default 16 and 128 MiB ratio), up from two with Hysteria's 8 and 20 MiB. Exhausting
+upload `STREAM` credit stalls additional upload `STREAM` data without necessarily
+blocking ACKs, control frames, QUIC `DATAGRAM`s, or the reverse download direction;
+download-side backpressure is governed separately by the peer's receive window and the
+server's `send_window`. The 32 MiB connection window is a QUIC flow-control credit
+allowance, not a hard process RSS cap. The price is one stream's ideal ceiling on long
+paths: 4 MiB per round trip is 335.54 Mbit/s at 100 ms RTT and 167.77 Mbit/s at 200 ms
+RTT (versus 335.54 Mbit/s at 200 ms with 8 MiB).
+
+Every lost packet leaves a hole in a stream until its retransmission arrives, and data
+behind a hole counts against the window without being read. A sender that loses a tenth
+of its packets and does not slow down therefore uses a stream window up and then waits
+for the receiver, giving the queue at the bottleneck room. With the larger 16 MiB
+window there is a second effect, which is why the smaller per-stream window is not left
+to choice: the QUIC library keeps at most 1024 separate pieces of a stream that wait
+for a hole to be filled, and closes the connection with an internal error ("too many
+gaps in stream buffer") when one more arrives. (The count of pieces grows with what
+waits behind a hole, not only with the holes: pieces that were merged once are not
+merged again with what later fills the holes between them.)
+
+Historical baseline comparing the earlier 8 and 20 MiB values against 16 and 128 MiB:
+measured with a rate declared at the link's 100 Mbit/s and a round trip of 150 ms,
+8 / 20 MiB had 1 % of packets dropped at the bottleneck instead of 10 %, datagrams in
+the same tunnel 15 to 35 ms faster and 1 % of them lost instead of 5 to 8 %, at the
+same goodput (at 30 ms the windows were not reached). Under the same 100 Mbit/s, 150 ms
+setup, 5 of 12 downloads ended with "too many gaps in stream buffer" after 18 to 22
+seconds with 16 MiB per stream, versus none of 30 with 8 MiB. A sender that answers
+loss (BBR, Cubic) was not seen to get there: 12 downloads with BBR at 10 and 15 %
+random loss, six with each pair of windows, all completed.
+
+Measured comparison of 8 / 20 MiB versus 4 / 32 MiB with paced Brutal over a bottleneck
+queue relay (100 ms queue unless noted, client and server in one release process):
+
+* Assembler gap disconnects ("too many gaps in stream buffer"): 0 of 40 runs with
+  8 / 20 MiB and 0 of 40 runs with 4 / 32 MiB across equal-rate, 2x over-declared
+  (200 over 100 Mbit/s), and 5 % dispersed-loss over-declared (150 over 100 Mbit/s,
+  50 ms queue) runs at 100 and 200 ms RTT.
+* Equal-rate 100 Mbit/s link (100 and 200 ms RTT, 1 and 4 streams): both pairs saturate
+  the path at ~95.9 Mbit/s steady goodput (4-stream 100 ms: 95.9 vs 93.0 Mbit/s);
+  active-transfer `VmHWM` is lower with 4 / 32 MiB (22.1–41.3 MiB vs 31.0–46.3 MiB).
+* Equal-rate high-BDP 250 Mbit/s link: at 100 ms RTT both carry ~239.7 Mbit/s on 1 and
+  4 streams; at 200 ms RTT 1-stream goodput drops from 239.7 Mbit/s (8 / 20) to
+  147.7 Mbit/s (4 / 32, matching `7/8 * 4 MiB / 200 ms` with quinn's 1/8
+  `MAX_STREAM_DATA` refresh step), while 4 concurrent streams recover the full
+  239.7 Mbit/s on both pairs (`VmHWM` 48.9 vs 58.1 MiB).
+* Over-declared 200 Mbit/s over 100 Mbit/s link: 4-stream goodput is nearly tied
+  (100 ms: 95.6 vs 96.5 Mbit/s; 200 ms: 88.8 vs 90.2 Mbit/s) with lower active `VmHWM`
+  for 4 / 32 MiB (60.4–63.5 vs 72.1–75.8 MiB). On 1 stream, 4 / 32 MiB cuts bottleneck
+  drop rate (200 ms: 11.7 % vs 18.7 %) at lower single-stream goodput (100 ms: 80.8 vs
+  92.8 Mbit/s; 200 ms: 77.3 vs 83.3 Mbit/s); under 5 % dispersed random loss (150 over
+  100 Mbit/s, 1 stream), drop rate falls (200 ms: 14.0 % vs 19.4 %) while single-stream
+  head-of-line waiting behind holes lowers goodput (100 ms: 71.6 vs 91.2 Mbit/s;
+  200 ms: 44.8 vs 71.0 Mbit/s).
+* Worst-case stalled upload streams pinning the full connection window (client and
+  server in one process): 8 / 20 MiB (20 MiB pinned) raised `VmRSS` from 5.5 to
+  55.3 MiB (`VmHWM` 55.3 MiB); 4 / 32 MiB (32 MiB pinned) raised `VmRSS` from 5.5 to
+  78.6 MiB (`VmHWM` 78.7 MiB).
+
+Windows set by hand (the fields of `BudTransport` with
 `cap_windows_for_declared_rates` switched off) are used as given; whoever raises
-them towards a Brutal sender should declare a rate the path carries. A sender that
-answers loss (BBR, Cubic) was not seen to get there: 12 downloads with BBR at 10 and
-15 % random loss, six with each pair of windows, all completed.
+them towards a Brutal sender should declare a rate the path carries.
 
 The target rate:
 
@@ -1900,8 +1948,8 @@ nothing.
 | datagram queue | 75 ms at the current rate, at least 32 datagrams |
 | request timeout | 10 s |
 | time for the confirmation of a first flight | 10 s (default) |
-| stream receive window | 16 MiB (default; at most 16 MiB, section 5.7); 8 MiB towards a declared rate (section 17) |
-| connection receive window | 128 MiB (default); 20 MiB towards a declared rate |
+| stream receive window | 16 MiB (default; at most 16 MiB, section 5.7); 4 MiB towards a declared rate (section 17) |
+| connection receive window | 128 MiB (default); 32 MiB towards a declared rate |
 | idle timeout | 180 s (default, both sides; the lower one applies) |
 | client keep-alive | 15 to 25 s, drawn once per connection |
 | client gives up a silent server | after 15 s of sending without an answer (default) |

@@ -367,7 +367,7 @@ impl<D: Dialer + 'static> BudServer<D> {
     }
 
     /// The transport configuration this server listens with.
-    fn listener_config(&self) -> BudListenerConfig {
+    pub(crate) fn listener_config(&self) -> BudListenerConfig {
         let config = &self.inner.config;
         let users = self
             .inner

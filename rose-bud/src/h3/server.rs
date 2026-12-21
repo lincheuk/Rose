@@ -212,7 +212,7 @@ impl Shared {
 /// listener's, with the windows and stream counts of a web server that expects
 /// requests. What can be raised later is raised when the connection authenticates;
 /// the window of one stream and the idle timeout cannot, and stay the listener's.
-fn pre_auth_transport(listener: &BudTransport) -> BudTransport {
+pub(crate) fn pre_auth_transport(listener: &BudTransport) -> BudTransport {
     let mut transport = listener.clone();
     transport.max_concurrent_bidi_streams = transport
         .max_concurrent_bidi_streams

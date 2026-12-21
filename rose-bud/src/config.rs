@@ -51,11 +51,21 @@ pub const MAX_ACK_THRESHOLD: u32 = 100;
 /// upload, at the same goodput.
 pub const DEFAULT_ACK_THRESHOLD: u32 = 10;
 
-/// Per-stream receive window towards a peer that may send at a declared rate (Brutal);
-/// see [`BudTransport::cap_windows_for_declared_rates`].
-pub const DECLARED_RATE_STREAM_RECEIVE_WINDOW: u32 = 8 << 20;
-/// Connection-level receive window towards a peer that may send at a declared rate.
-pub const DECLARED_RATE_RECEIVE_WINDOW: u32 = 20 << 20;
+/// Per-stream receive window towards a peer that may send at a declared rate (Brutal):
+/// 4 MiB; see [`BudTransport::cap_windows_for_declared_rates`].
+///
+/// One stream moves at most one window per round trip, giving an ideal single-stream
+/// ceiling of 335.54 Mbit/s at 100 ms RTT and 167.77 Mbit/s at 200 ms RTT.
+pub const DECLARED_RATE_STREAM_RECEIVE_WINDOW: u32 = 4 << 20;
+/// Connection-level receive window towards a peer that may send at a declared rate:
+/// 32 MiB.
+///
+/// Together with [`DECLARED_RATE_STREAM_RECEIVE_WINDOW`] (4 MiB), this provides a
+/// shared upload `STREAM` flow-control credit headroom of
+/// `floor((32 - 32 / 8) / 4) = 7` stalled upload streams (matching
+/// [`BudTransport::server_default`]'s 16 / 128 MiB ratio). This is a QUIC flow-control
+/// credit allowance rather than a hard process RSS cap.
+pub const DECLARED_RATE_RECEIVE_WINDOW: u32 = 32 << 20;
 
 /// Initial path MTU (UDP payload size). MTU discovery raises it after the handshake.
 pub const INITIAL_MTU: u16 = 1232;
@@ -92,11 +102,14 @@ pub struct BudTransport {
     /// together that has not been consumed yet.
     ///
     /// Every stream whose reader stopped (a paused download, a destination that does
-    /// not take an upload) holds up to one stream window of it, and new credit is only
-    /// announced in steps of an eighth. The connection therefore carries on with
-    /// `floor(7/8 * receive_window / stream_receive_window)` such streams (seven with
-    /// the defaults) and comes to a halt for all streams with one more. It is also the
-    /// most memory one peer can make this end hold in stream data.
+    /// not take an upload) holds up to one stream window of shared `STREAM` credit, and
+    /// new credit is announced in steps of an eighth. Shared upload `STREAM` flow
+    /// control therefore carries on with
+    /// `floor((receive_window - floor(receive_window / 8)) / stream_receive_window)`
+    /// stalled streams (seven with both `server_default` and declared-rate defaults)
+    /// and stalls additional upload `STREAM` data with one more (without necessarily
+    /// blocking ACKs, control frames, QUIC `DATAGRAM`s, or the reverse direction). This
+    /// is a QUIC flow-control credit allowance, not a hard process RSS cap.
     pub receive_window: u32,
     /// Connection-level send buffer limit in bytes.
     pub send_window: u64,
@@ -112,19 +125,24 @@ pub struct BudTransport {
     pub mtu_discovery: bool,
     /// Whether the receive windows are lowered to
     /// [`DECLARED_RATE_STREAM_RECEIVE_WINDOW`] and [`DECLARED_RATE_RECEIVE_WINDOW`]
-    /// (8 and 20 MiB, those of Hysteria) where they are larger, on connections whose
-    /// peer may send at a declared rate: for a client that declares a download rate,
-    /// and for a server whose controller is Brutal. `true` by default.
+    /// (4 and 32 MiB) where they are larger, on connections whose peer may send at a
+    /// declared rate: for a server whose controller is Brutal. `true` by default.
+    ///
+    /// Lowering takes the per-field minimum with the configured windows (so a caller
+    /// that sets a 20 MiB connection window gets 4 / 20 MiB, headroom 4).
     ///
     /// A sender that holds its rate whatever is lost fills as much of the receiver's
     /// window as it is given with data that has holes in it. When the path carries
     /// less than was declared, a tenth of the packets is dropped, and with 16 MiB to
     /// fill the receiver ends up with more pieces of one stream than quinn keeps (1024):
     /// it then closes the whole connection with "too many gaps in stream buffer". The
-    /// smaller window is used up first; the sender then waits for the receiver, which
-    /// also keeps the queue in front of the bottleneck from overflowing all the time.
-    /// The price is the rate of one stream on long paths: 8 MiB per round trip are
-    /// 335 Mbit/s at 200 ms.
+    /// smaller per-stream window (4 MiB) bounds per-stream reordering gaps while the
+    /// 32 MiB connection window keeps shared upload `STREAM` credit headroom at seven
+    /// stalled streams (versus two with 8 / 20 MiB). Download-side backpressure is
+    /// governed separately by the peer's receive window and this endpoint's
+    /// [`BudTransport::send_window`]. The price is the ideal ceiling of one stream on
+    /// long paths: 4 MiB per round trip is 335.54 Mbit/s at 100 ms RTT and
+    /// 167.77 Mbit/s at 200 ms RTT.
     pub cap_windows_for_declared_rates: bool,
     /// How many packets that ask for an acknowledgement the **peer** may receive before
     /// it has to send one. The defaults set [`DEFAULT_ACK_THRESHOLD`]; 1 is what QUIC
