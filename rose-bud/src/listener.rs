@@ -36,6 +36,67 @@ use zeroize::Zeroizing;
 /// Smallest UDP datagram that may start a connection (RFC 9000 section 14.1).
 const MIN_FIRST_DATAGRAM: usize = 1200;
 
+/// Hard upper bound on `quinn::ServerConfig::max_incoming` for the Stealth appearance,
+/// keeping worst-case pre-accept memory bounded even for a very large `accept_backlog`.
+const STEALTH_MAX_INCOMING_CAP: usize = 4096;
+/// Per-`Incoming` subsequent-datagram buffer cap for the Stealth appearance (64 KiB,
+/// >50 full-size 1232-byte 0-RTT datagrams after the first datagram, >5x RFC 9002 IW10).
+///
+/// In `quinn-proto 0.11.19`, `incoming_buffer_size` counts only subsequent datagrams
+/// buffered while an `Incoming` waits to be accepted or ignored and does NOT include
+/// the first datagram itself.
+const STEALTH_INCOMING_BUFFER_SIZE: u64 = 64 << 10;
+/// Subsequent-datagram buffer budget scaled per Stealth `Incoming` slot.
+const STEALTH_INCOMING_BUFFER_PER_SLOT: u64 = 4 << 10;
+/// Hard upper bound on `quinn::ServerConfig::incoming_buffer_size_total` for the
+/// Stealth appearance (8 MiB, excluding first datagrams; tightened from quinn's
+/// 100 MiB default).
+const STEALTH_INCOMING_BUFFER_TOTAL_CAP: u64 = 8 << 20;
+
+/// Derives `(max_incoming, incoming_buffer_size, incoming_buffer_size_total)` for
+/// Stealth's `quinn::ServerConfig` from [`BudListenerConfig::accept_backlog`].
+///
+/// `max_incoming` tracks `ReplayCache`'s pending-flight budget (`2 * accept_backlog`,
+/// 2048 at the default backlog of 1024, capped at [`STEALTH_MAX_INCOMING_CAP`]),
+/// tightened from `quinn-proto 0.11.19`'s 65,536 default. `incoming_buffer_size` is
+/// 64 KiB (down from 10 MiB) and `incoming_buffer_size_total` scales at 4 KiB per
+/// slot within `[64 KiB, 8 MiB]` (down from 100 MiB).
+///
+/// Both buffer limits exclude the first datagram of each `Incoming`; worst-case
+/// pre-accept memory therefore equals `max_incoming` first datagrams (plus `Incoming`
+/// bookkeeping) on top of `incoming_buffer_size_total`.
+///
+/// This is a native admission-surface mitigation that lowers pre-accept resource
+/// exposure without dropping valid `LongType::Initial` packets (preserving RFC 9000
+/// §12.2 / RFC 9001 §4.9.1 coalesced-datagram semantics) and without maintaining a
+/// shadow CID table outside quinn. It is not a proof of strict fairness and does not
+/// stop an adversary holding `S_pub` from replaying Initial packets addressed to
+/// previously issued 8-byte CIDs of closed connections; exact pre-queue discrimination
+/// at admission requires upstream Quinn endpoint routing support.
+fn stealth_incoming_limits(accept_backlog: usize) -> (usize, u64, u64) {
+    let max_incoming = accept_backlog
+        .saturating_mul(2)
+        .clamp(1, STEALTH_MAX_INCOMING_CAP);
+    let buffer_total = (max_incoming as u64)
+        .saturating_mul(STEALTH_INCOMING_BUFFER_PER_SLOT)
+        .clamp(
+            STEALTH_INCOMING_BUFFER_SIZE,
+            STEALTH_INCOMING_BUFFER_TOTAL_CAP,
+        );
+    let buffer_per_incoming = STEALTH_INCOMING_BUFFER_SIZE.min(buffer_total);
+    (max_incoming, buffer_per_incoming, buffer_total)
+}
+
+/// Applies Stealth's native pre-accept admission limits to `server_config`.
+fn apply_stealth_incoming_limits(server_config: &mut quinn::ServerConfig, accept_backlog: usize) {
+    let (max_incoming, incoming_buffer_size, incoming_buffer_size_total) =
+        stealth_incoming_limits(accept_backlog);
+    server_config
+        .max_incoming(max_incoming)
+        .incoming_buffer_size(incoming_buffer_size)
+        .incoming_buffer_size_total(incoming_buffer_size_total);
+}
+
 /// A user allowed to connect.
 #[derive(Clone, Debug)]
 pub struct BudUser {
@@ -951,6 +1012,7 @@ impl BudListener {
         server_config.transport_config(transport);
         // No NEW_TOKEN frames: the filter drops Initial packets that carry a token.
         server_config.validation_token.sent(0);
+        apply_stealth_incoming_limits(&mut server_config, config.accept_backlog);
 
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config,
@@ -1400,3 +1462,7 @@ async fn accept_loop(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/listener.rs"]
+mod tests;

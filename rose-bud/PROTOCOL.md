@@ -1213,10 +1213,23 @@ Implementation notes that matter when changing the QUIC library (quinn-proto 0.1
 * The library offers an Initial packet as a new connection attempt before it has
   authenticated the packet. A replayed Initial packet that carries an issued 8-byte
   connection id of a connection that no longer exists therefore reaches the accept
-  loop, which ignores it (counted in `BudStats::incoming_ignored`). The library's
-  "refuse" and "close" answers to an Initial packet are built outside its normal
-  packet builder and do not get the padding of section 6; the filter of section 8
-  exists to make them unreachable, and a closed listener passes no Initial packets on.
+  loop, which ignores it (counted in `BudStats::incoming_ignored`). To tighten the
+  pre-accept resource exposure surface without dropping valid Initial packets or
+  keeping a shadow connection id table outside the library, the Stealth listener sets
+  `ServerConfig::max_incoming` (`min(2 * accept_backlog, 4096)`, 2048 by default
+  versus the library's 65,536), `incoming_buffer_size` (64 KiB versus 10 MiB) and
+  `incoming_buffer_size_total` (`4 KiB * max_incoming`, clamped to 64 KiB..=8 MiB,
+  versus 100 MiB). Neither buffer limit counts the first datagram of each queued
+  `Incoming`, so worst-case pre-accept memory must account for `max_incoming` first
+  datagrams on top of `incoming_buffer_size_total`. This is a native exposure-surface
+  mitigation rather than a fairness proof or a root fix against a holder of `S_pub`
+  replaying Initial packets for closed 8-byte connection ids; exact pre-queue
+  discrimination at admission would require upstream endpoint routing hooks. The
+  HTTP/3 appearance keeps its own `H3Limits` controls and separate `ServerConfig`.
+  The library's "refuse" and "close" answers to an Initial packet are built outside
+  its normal packet builder and do not get the padding of section 6; the filter of
+  section 8 exists to make them unreachable, and a closed listener passes no Initial
+  packets on.
 * A client endpoint of the library (one without a server configuration) answers an
   Initial packet that is not the answer to its own with a stateless reset
   (`Endpoint::handle_first_packet`), and so does it answer any datagram once its
