@@ -630,7 +630,7 @@ async fn serve_connection(
     let (least, most) = GOAWAY_LINGER;
     tokio::select! {
         () = tokio::time::sleep((connection.rtt() * 2).clamp(least, most)) => {}
-        _ = connection.closed() => {}
+        _ = connection.closed() => return,
     }
     conn::close(&connection, H3_NO_ERROR);
 }
@@ -771,7 +771,13 @@ impl Session {
         let timeout = self.shared.limits.request_timeout;
         let received = match tokio::time::timeout(timeout, read_request(&mut recv)).await {
             Ok(Ok(received)) => received,
-            Ok(Err(ReadFailure::Gone)) => return,
+            Ok(Err(
+                ReadFailure::Reset
+                | ReadFailure::ConnectionLost
+                | ReadFailure::ClosedStream
+                | ReadFailure::IllegalOrderedRead
+                | ReadFailure::ZeroRttRejected,
+            )) => return,
             Ok(Err(ReadFailure::Fault(Fault::Connection(code)))) => {
                 conn::close(&self.connection, code);
                 return;

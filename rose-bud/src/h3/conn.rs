@@ -9,24 +9,47 @@ use super::codec::{
 };
 use super::{MAX_CONTROL_STREAM_BYTES, MAX_QPACK_STREAM_BYTES, MAX_UNI_STREAMS_TOTAL};
 use crate::config::get_varint;
-use quinn::{Connection, RecvStream, SendStream, VarInt};
+use quinn::{Connection, ReadError, RecvStream, SendStream, VarInt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
 /// Why reading a stream stopped short of what was asked for.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReadFailure {
-    /// The peer reset the stream, or the connection is gone: nothing to answer.
-    Gone,
-    /// What was read breaks a rule.
+    /// The peer actively reset this stream (`RESET_STREAM`).
+    Reset,
+    /// The underlying QUIC connection is already lost; callers must exit without
+    /// calling `connection.close`, which would overwrite `close_reason()` with
+    /// `LocallyClosed`.
+    ConnectionLost,
+    /// This stream handle is already closed or stopped; does not imply the whole
+    /// connection is gone or that the peer closed a critical stream.
+    ClosedStream,
+    /// Local ordered-read API misuse (after an unordered read); not a peer protocol
+    /// error.
+    IllegalOrderedRead,
+    /// Client-only 0-RTT stream rejection; unexpected local state on a server stream,
+    /// so the task exits without overwriting the connection's close reason.
+    ZeroRttRejected,
+    /// What was read breaks an HTTP/3 or QPACK rule.
     Fault(Fault),
 }
 
 impl From<Fault> for ReadFailure {
     fn from(fault: Fault) -> Self {
         Self::Fault(fault)
+    }
+}
+
+fn map_read_error(error: ReadError) -> ReadFailure {
+    match error {
+        ReadError::Reset(_) => ReadFailure::Reset,
+        ReadError::ConnectionLost(_) => ReadFailure::ConnectionLost,
+        ReadError::ClosedStream => ReadFailure::ClosedStream,
+        ReadError::IllegalOrderedRead => ReadFailure::IllegalOrderedRead,
+        ReadError::ZeroRttRejected => ReadFailure::ZeroRttRejected,
     }
 }
 
@@ -76,7 +99,25 @@ impl<'a> FrameReader<'a> {
                 self.finished = true;
                 Ok(false)
             }
-            Err(_) => Err(ReadFailure::Gone),
+            Err(error) => Err(map_read_error(error)),
+        }
+    }
+
+    /// Reads the unidirectional stream type varint at the start of a peer stream.
+    ///
+    /// Per RFC 9114 §6.2, a receiver MUST tolerate unidirectional streams being closed
+    /// or reset prior to receiving the stream header. Ending on FIN before the varint
+    /// completes returns `Ok(None)` instead of `H3_FRAME_ERROR`, while frame-level
+    /// varints still use [`Self::varint`].
+    async fn stream_type(&mut self) -> Result<Option<u64>, ReadFailure> {
+        loop {
+            if let Some((value, used)) = get_varint(self.unread()) {
+                self.at += used;
+                return Ok(Some(value));
+            }
+            if !self.fill().await? {
+                return Ok(None);
+            }
         }
     }
 
@@ -254,7 +295,14 @@ async fn read_peer_streams(connection: Connection) {
 
 async fn read_peer_stream(connection: Connection, mut recv: RecvStream, peer: Arc<PeerStreams>) {
     let fault = match peer_stream(&mut recv, &peer).await {
-        Ok(()) | Err(ReadFailure::Gone) => return,
+        Ok(())
+        | Err(
+            ReadFailure::Reset
+            | ReadFailure::ConnectionLost
+            | ReadFailure::ClosedStream
+            | ReadFailure::IllegalOrderedRead
+            | ReadFailure::ZeroRttRejected,
+        ) => return,
         Err(ReadFailure::Fault(fault)) => fault,
     };
     match fault {
@@ -267,8 +315,8 @@ async fn read_peer_stream(connection: Connection, mut recv: RecvStream, peer: Ar
 
 async fn peer_stream(recv: &mut RecvStream, peer: &PeerStreams) -> Result<(), ReadFailure> {
     let mut reader = FrameReader::new(recv);
-    let Some(stream_type) = reader.varint().await? else {
-        // A stream that ended before it said what it is.
+    let Some(stream_type) = reader.stream_type().await? else {
+        // A stream that ended before its type header completed (RFC 9114 §6.2).
         return Ok(());
     };
     let once = |seen: &AtomicBool| {
@@ -291,11 +339,18 @@ async fn peer_stream(recv: &mut RecvStream, peer: &PeerStreams) -> Result<(), Re
             })?;
             match reader.drain(MAX_QPACK_STREAM_BYTES).await {
                 Ok(None) => Err(Fault::Connection(H3_EXCESSIVE_LOAD).into()),
-                // The stream ended, one way or the other: it may not.
-                Ok(Some(())) | Err(ReadFailure::Gone) => {
+                // RFC 9204 §4.2: peer FIN or RESET_STREAM on a QPACK stream is a
+                // connection error; connection loss and local read stops are not.
+                Ok(Some(())) | Err(ReadFailure::Reset) => {
                     Err(Fault::Connection(H3_CLOSED_CRITICAL_STREAM).into())
                 }
-                Err(failure) => Err(failure),
+                Err(
+                    failure @ (ReadFailure::ConnectionLost
+                    | ReadFailure::ClosedStream
+                    | ReadFailure::IllegalOrderedRead
+                    | ReadFailure::ZeroRttRejected
+                    | ReadFailure::Fault(_)),
+                ) => Err(failure),
             }
         }
         // Nobody was given a push identifier to push with.
@@ -308,9 +363,13 @@ async fn peer_stream(recv: &mut RecvStream, peer: &PeerStreams) -> Result<(), Re
 /// control stream may carry, passed over. It never ends while the connection lives.
 async fn control_stream(reader: &mut FrameReader<'_>) -> Result<(), ReadFailure> {
     let closed = || ReadFailure::Fault(Fault::Connection(H3_CLOSED_CRITICAL_STREAM));
-    let gone_is_closed = |failure| match failure {
-        ReadFailure::Gone => closed(),
-        fault => fault,
+    let reset_is_closed = |failure| match failure {
+        ReadFailure::Reset => closed(),
+        ReadFailure::ConnectionLost
+        | ReadFailure::ClosedStream
+        | ReadFailure::IllegalOrderedRead
+        | ReadFailure::ZeroRttRejected
+        | ReadFailure::Fault(_) => failure,
     };
     let mut budget = MAX_CONTROL_STREAM_BYTES as u64;
     let mut first = true;
@@ -318,19 +377,19 @@ async fn control_stream(reader: &mut FrameReader<'_>) -> Result<(), ReadFailure>
         let frame_type = reader
             .varint()
             .await
-            .map_err(gone_is_closed)?
+            .map_err(reset_is_closed)?
             .ok_or_else(closed)?;
         let len = reader
             .varint()
             .await
-            .map_err(gone_is_closed)?
+            .map_err(reset_is_closed)?
             .ok_or(Fault::Connection(H3_FRAME_ERROR))?;
         budget = budget
             .checked_sub(len.saturating_add(2))
             .ok_or(Fault::Connection(H3_EXCESSIVE_LOAD))?;
         match (first, frame_type) {
             (true, FRAME_SETTINGS) => {
-                let payload = reader.bytes(len as usize).await.map_err(gone_is_closed)?;
+                let payload = reader.bytes(len as usize).await.map_err(reset_is_closed)?;
                 codec::check_settings(&payload)?;
             }
             (true, _) => return Err(Fault::Connection(H3_MISSING_SETTINGS).into()),
@@ -338,8 +397,12 @@ async fn control_stream(reader: &mut FrameReader<'_>) -> Result<(), ReadFailure>
             | (false, 0x02 | 0x06 | 0x08 | 0x09) => {
                 return Err(Fault::Connection(H3_FRAME_UNEXPECTED).into());
             }
-            (false, _) => reader.skip(len).await.map_err(gone_is_closed)?,
+            (false, _) => reader.skip(len).await.map_err(reset_is_closed)?,
         }
         first = false;
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/h3_conn.rs"]
+mod tests;
