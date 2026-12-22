@@ -124,3 +124,48 @@ fn a_number_too_large_for_a_varint_is_written_as_the_largest() {
     put_varint(&mut out, MAX_VARINT + 1);
     assert_eq!(get_varint(&out), Some((MAX_VARINT, 8)));
 }
+
+#[test]
+fn stealth_transport_maps_zero_idle_to_none_and_rejects_submillisecond() {
+    let mut transport = BudTransport::server_default();
+
+    // Exact zero disables local idle timeout via None (avoiding quinn-proto's 0 ms
+    // Endpoint::accept rejection while omitting the default-0 transport parameter).
+    transport.max_idle_timeout = Duration::ZERO;
+    let built_zero = format!("{:?}", transport.build_stealth().unwrap());
+    assert!(
+        built_zero.contains("max_idle_timeout: None"),
+        "expected None idle timeout for Duration::ZERO, got {built_zero}"
+    );
+    // H3 keeps the baseline build() behaviour untouched.
+    let built_h3_zero = format!("{:?}", transport.build().unwrap());
+    assert!(
+        built_h3_zero.contains("max_idle_timeout: Some(0)"),
+        "expected H3 build() to remain unchanged, got {built_h3_zero}"
+    );
+
+    // Positive sub-millisecond durations must be rejected explicitly rather than
+    // truncating to 0 ms.
+    for sub_ms in [Duration::from_nanos(1), Duration::from_micros(999)] {
+        transport.max_idle_timeout = sub_ms;
+        let err = transport.build_stealth().unwrap_err();
+        assert!(
+            matches!(err, Error::Config(msg) if msg.contains("zero or at least 1 ms")),
+            "unexpected error for {sub_ms:?}: {err:?}"
+        );
+    }
+
+    // Exactly 1 ms and typical positive values convert to Some(ms) (conversion check only).
+    for (dur, expected) in [
+        (Duration::from_millis(1), "max_idle_timeout: Some(1)"),
+        (Duration::from_secs(5), "max_idle_timeout: Some(5000)"),
+        (Duration::from_secs(180), "max_idle_timeout: Some(180000)"),
+    ] {
+        transport.max_idle_timeout = dur;
+        let built = format!("{:?}", transport.build_stealth().unwrap());
+        assert!(
+            built.contains(expected),
+            "expected {expected} for {dur:?}, got {built}"
+        );
+    }
+}

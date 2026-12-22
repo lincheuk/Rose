@@ -519,18 +519,27 @@ In order; any failure drops the datagram:
 
 1. The datagram is at least 1200 bytes long and the token field is empty.
 2. The Initial packet decrypts under the keys of section 5.2 for its destination
-   connection id, with zero reserved bits. Its frames are only PADDING, PING and
-   CRYPTO; the CRYPTO frames are contiguous from offset 0 and contain exactly one
-   well-formed message 1 (section 4.2), nothing less and nothing more.
+   connection id, with zero reserved bits. Truncated packet numbers are expanded per
+   RFC 9000 appendix A.3 within the 62-bit QUIC packet number space (`0..=2^62 - 1`):
+   when the destination connection id has a live entry from the same source address and
+   port whose first-flight retransmissions are still open, the expected number is one
+   above its highest recorded Initial packet number; otherwise the expected number is 0.
+   Its frames are only PADDING, PING and CRYPTO; the CRYPTO frames are contiguous from
+   offset 0 and contain exactly one well-formed message 1 (section 4.2), nothing less
+   and nothing more.
 3. `ts` is within the window (section 4.5). A server whose own clock cannot be read
    as a time since the Unix epoch drops every first flight; it MUST NOT take a made-up
    time (zero, say) in its place.
 4. Replay check (section 9), by `e_c`:
    * unknown: continue with step 5;
-   * known with the same destination connection id, handshake still in progress, from
+   * known with the same destination connection id, handshake still in progress and
+     within its active lifetime (section 9), no client Handshake packet has decrypted
+     and authenticated yet (local condition aligned with RFC 9001 section 4.9.1), from
      the address and port the flight was verified from, and with a message 1 that is
      byte for byte the one on record (compared by its hash, in constant time): this is
-     QUIC retransmitting the flight; pass it on without further checks;
+     QUIC retransmitting the flight; pass it on without further checks (advancing the
+     recorded highest Initial packet number strictly when the expanded number exceeds
+     it);
    * otherwise: drop.
 5. `DH(S_priv, e_c)`, open `hint`, find the user, open `sealed1`. For a `uid` without a
    user the server does the same work before it drops (section 4.2).
@@ -611,7 +620,13 @@ Server:
   (the **new** packets; a Handshake packet is new only until the first 1-RTT packet
   of its connection was opened); or
   (b) it was a first flight that passed section 8.1, for the first time or again
-  under an Initial packet number above every number it came under before.
+  under an expanded 62-bit Initial packet number strictly above every number it came
+  under before (while first-flight retransmissions remain open). Once a client
+  Handshake packet has decrypted and authenticated, or the entry has ended, no newly
+  classified first flight advances that number or produces a new port update (a
+  single datagram already classified as fresh just before closure may still finish
+  its write-back). A higher packet number orders first-flight retransmissions only
+  and never implies address authentication or handshake completion.
   That a datagram passed section 8 says nothing: that takes no key (section 10). No
   other Initial packet counts, and no 0-RTT packet. When datagrams with the same
   packet arrive on several ports before the packet was opened, the port of the first
@@ -756,6 +771,18 @@ its accept backlog, 2048 by default) and drops new first flights while that many
 Without both, a user who floods a server with first flights keeps the state of every
 one of them in memory for the whole lifetime of an entry. The handshake state of an
 entry is erased likewise when its connection takes it over or ends.
+
+An *active* entry also has a bounded absolute handshake lifetime counted on the same
+monotonic clock from the moment the accept loop moves it from *pending* to *active*
+(this implementation: 60 seconds by default on a direct Stealth listener, or the
+local idle timeout when shorter and non-zero; `min(handshake_timeout, 285 s)` on a
+server-owned Stealth listener so the active deadline always falls before the 300-second
+tombstone check). Because valid QUIC Initial packets can reset QUIC's idle timer, a
+handshake is only allowed to complete if its finish tag commits strictly before its
+effective deadline in the attempt's serialized arbiter; once that deadline is reached,
+the entry stops serving cache lookups, the handshake can no longer complete, and the
+listener's observer actively clears the entry and closes an unconfirmed connection
+(retaining the `e_c` and destination connection id tombstone until entry expiry).
 
 Entries are kept for 300 seconds, which is more than twice the timestamp window: by the
 time an entry is forgotten, its message 1 is rejected by its timestamp. That holds
@@ -908,7 +935,12 @@ than the amplification limit of section 8 allows.
     from another port, until the client's Handshake packet or its next
     retransmission arrives. The client's own flight, sealed again under a higher
     Initial packet number by somebody who has the server public key and saw it on
-    the path, does the same to that one handshake, for as long.
+    the path, can advance the recorded Initial packet number (including by unit
+    steps, which no receive-side jump cap can block) so that lower-numbered
+    retransmissions of that flight no longer count as fresh for the reply table;
+    this exposure is bounded per attempt because first-flight Initial
+    retransmissions stop once a client Handshake packet authenticates, and the
+    attempt itself is bounded by its active handshake lifetime (section 9).
   - *A user of the server, for an address he was at first.* A user who stretches
     the probe timeouts of a connection of his as described above, and keeps
     writing an address on its packets, has a connection that stayed at that

@@ -820,19 +820,60 @@ pub(crate) fn initial_keys(deployment: &Deployment, dst_cid: &[u8], side: Side) 
     keys(INITIAL_CIPHER, side, Level::Long, &client, &server)
 }
 
-/// Removes header protection from, and decrypts, a client Initial packet held in `packet`
-/// (exactly one QUIC packet, starting at its first byte).
+/// Largest valid QUIC packet number (RFC 9000 section 12.3: `2^62 - 1`).
+pub(crate) const MAX_QUIC_PACKET_NUMBER: u64 = (1u64 << 62) - 1;
+
+/// Reconstructs a full QUIC packet number from `truncated_pn` of `pn_len` bytes (1..=4)
+/// around `expected_pn` (RFC 9000 appendix A.3), rejecting values outside `0..=2^62 - 1`.
 ///
-/// `pn_offset` is the offset of the packet number field. On success returns the packet
-/// number and the range of the decrypted frames within `packet`. The number is the
-/// one the packet was sealed under: the bytes of its field, which is all of it for
-/// the first packets of a connection, and a sender who left bytes out made a packet
-/// that does not open here.
-pub(crate) fn open_client_initial(
+/// `expected_pn` is already the caller's expected next number (not incremented here).
+pub(crate) fn decode_packet_number(
+    expected_pn: u64,
+    truncated_pn: u32,
+    pn_len: usize,
+) -> Option<u64> {
+    if !(1..=4).contains(&pn_len) || expected_pn > MAX_QUIC_PACKET_NUMBER + 1 {
+        return None;
+    }
+    let pn_nbits = pn_len * 8;
+    let pn_win = 1u64 << pn_nbits;
+    let pn_hwin = pn_win >> 1;
+    let pn_mask = pn_win - 1;
+    let truncated = u64::from(truncated_pn);
+    if truncated > pn_mask {
+        return None;
+    }
+    let candidate = (expected_pn & !pn_mask) | truncated;
+    let decoded = if expected_pn
+        .checked_sub(pn_hwin)
+        .is_some_and(|low| candidate <= low)
+        && candidate < (1u64 << 62) - pn_win
+    {
+        candidate + pn_win
+    } else if expected_pn
+        .checked_add(pn_hwin)
+        .is_some_and(|high| candidate > high)
+        && candidate >= pn_win
+    {
+        candidate - pn_win
+    } else {
+        candidate
+    };
+    (decoded <= MAX_QUIC_PACKET_NUMBER).then_some(decoded)
+}
+
+/// Removes header protection from, and decrypts, a client Initial packet held in `packet`
+/// (exactly one QUIC packet, starting at its first byte), expanding its truncated packet
+/// number around `expected_pn` (RFC 9000 appendix A.3).
+///
+/// `pn_offset` is the offset of the packet number field. On success returns the full 62-bit
+/// packet number and the range of the decrypted frames within `packet`.
+pub(crate) fn open_client_initial_with_expected(
     deployment: &Deployment,
     dst_cid: &[u8],
     packet: &mut [u8],
     pn_offset: usize,
+    expected_pn: u64,
 ) -> Option<(u64, std::ops::Range<usize>)> {
     if packet.len() < pn_offset + 4 + HP_SAMPLE_LEN {
         return None;
@@ -845,15 +886,27 @@ pub(crate) fn open_client_initial(
         return None;
     }
     let pn_len = usize::from(packet[0] & 0x03) + 1;
-    let mut number = 0u64;
+    let mut truncated = 0u32;
     for byte in &packet[pn_offset..pn_offset + pn_len] {
-        number = (number << 8) | u64::from(*byte);
+        truncated = (truncated << 8) | u32::from(*byte);
     }
+    let number = decode_packet_number(expected_pn, truncated, pn_len)?;
     let header_len = pn_offset + pn_len;
     let packet_key = BudPacketKey::new(INITIAL_CIPHER, &client_secret);
     let (header, body) = packet.split_at_mut(header_len);
     let plain_len = packet_key.open(number, header, body).ok()?;
     Some((number, header_len..header_len + plain_len))
+}
+
+/// Removes header protection from, and decrypts, a client Initial packet with `expected_pn = 0`.
+#[cfg(test)]
+pub(crate) fn open_client_initial(
+    deployment: &Deployment,
+    dst_cid: &[u8],
+    packet: &mut [u8],
+    pn_offset: usize,
+) -> Option<(u64, std::ops::Range<usize>)> {
+    open_client_initial_with_expected(deployment, dst_cid, packet, pn_offset, 0)
 }
 
 #[cfg(test)]

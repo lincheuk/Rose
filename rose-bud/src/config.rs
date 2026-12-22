@@ -209,17 +209,45 @@ impl BudTransport {
         Ok(())
     }
 
+    #[cfg(any(feature = "h3", test))]
     pub(crate) fn build(&self) -> Result<TransportConfig> {
+        let idle = IdleTimeout::try_from(self.max_idle_timeout)
+            .map_err(|_| Error::Config("max_idle_timeout out of range"))?;
+        self.build_with_idle(Some(idle))
+    }
+
+    /// Builds a QUIC transport configuration for the Stealth appearance.
+    ///
+    /// Exact zero maps to `max_idle_timeout(None)` so quinn-proto does not reject incoming
+    /// connections as already timed out before creating them (`Endpoint::accept` treats
+    /// `Some(0)` as a 0 ms idle deadline); omitting the default-0 parameter still conveys
+    /// no local idle limit per RFC 9000 section 18.2. Positive sub-millisecond durations
+    /// are rejected explicitly rather than silently truncating to 0 ms.
+    pub(crate) fn build_stealth(&self) -> Result<TransportConfig> {
+        let idle = if self.max_idle_timeout.is_zero() {
+            None
+        } else if self.max_idle_timeout < Duration::from_millis(1) {
+            return Err(Error::Config(
+                "max_idle_timeout must be zero or at least 1 ms",
+            ));
+        } else {
+            Some(
+                IdleTimeout::try_from(self.max_idle_timeout)
+                    .map_err(|_| Error::Config("max_idle_timeout out of range"))?,
+            )
+        };
+        self.build_with_idle(idle)
+    }
+
+    fn build_with_idle(&self, idle: Option<IdleTimeout>) -> Result<TransportConfig> {
         if self.datagram_receive_buffer_size < ZERO_RTT_MAX_DATAGRAM_FRAME as usize {
             return Err(Error::Config(
                 "datagram_receive_buffer_size is below the fixed 0-RTT datagram size",
             ));
         }
-        let idle = IdleTimeout::try_from(self.max_idle_timeout)
-            .map_err(|_| Error::Config("max_idle_timeout out of range"))?;
         let mut transport = TransportConfig::default();
         transport
-            .max_idle_timeout(Some(idle))
+            .max_idle_timeout(idle)
             .keep_alive_interval(self.keep_alive_interval)
             .max_concurrent_bidi_streams(VarInt::from_u32(self.max_concurrent_bidi_streams))
             .max_concurrent_uni_streams(VarInt::from_u32(self.max_concurrent_uni_streams))

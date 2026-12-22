@@ -443,7 +443,43 @@ fn handshake_keys_witness_the_peer() {
     assert_eq!(server.packet.remote.integrity_limit(), 1 << 52);
 }
 
-/// Builds a protected client Initial packet around `frames`.
+/// Builds a protected client Initial packet around `frames` using a 62-bit packet number
+/// encoded in `pn_len` wire bytes (1..=4).
+pub(crate) fn client_initial_with_pn_len(
+    deployment: &Deployment,
+    version: u32,
+    dcid: &[u8],
+    token: &[u8],
+    full_number: u64,
+    pn_len: usize,
+    frames: &[u8],
+) -> (Vec<u8>, usize) {
+    assert!((1..=4).contains(&pn_len), "pn_len must be 1..=4");
+    let first = 0xc0u8 | ((pn_len as u8) - 1);
+    let mut packet = vec![first];
+    packet.extend_from_slice(&version.to_be_bytes());
+    packet.push(dcid.len() as u8);
+    packet.extend_from_slice(dcid);
+    packet.push(0);
+    crate::config::put_varint(&mut packet, token.len() as u64);
+    packet.extend_from_slice(token);
+    let length = pn_len + frames.len() + TAG_LEN;
+    packet.extend_from_slice(&((length as u16) | 0x4000).to_be_bytes());
+    let pn_offset = packet.len();
+    let pn_bytes = (full_number as u32).to_be_bytes();
+    packet.extend_from_slice(&pn_bytes[4 - pn_len..]);
+    let header_len = packet.len();
+    packet.extend_from_slice(frames);
+    packet.extend_from_slice(&[0u8; TAG_LEN]);
+    let keys = initial_keys(deployment, dcid, Side::Client);
+    keys.packet
+        .local
+        .encrypt(full_number, &mut packet, header_len);
+    keys.header.local.encrypt(pn_offset, &mut packet);
+    (packet, pn_offset)
+}
+
+/// Builds a protected client Initial packet around `frames` with a 4-byte packet number.
 pub(crate) fn client_initial(
     deployment: &Deployment,
     version: u32,
@@ -452,26 +488,15 @@ pub(crate) fn client_initial(
     number: u32,
     frames: &[u8],
 ) -> (Vec<u8>, usize) {
-    let mut packet = vec![0xc3];
-    packet.extend_from_slice(&version.to_be_bytes());
-    packet.push(dcid.len() as u8);
-    packet.extend_from_slice(dcid);
-    packet.push(0);
-    crate::config::put_varint(&mut packet, token.len() as u64);
-    packet.extend_from_slice(token);
-    let length = 4 + frames.len() + TAG_LEN;
-    packet.extend_from_slice(&((length as u16) | 0x4000).to_be_bytes());
-    let pn_offset = packet.len();
-    packet.extend_from_slice(&number.to_be_bytes());
-    let header_len = packet.len();
-    packet.extend_from_slice(frames);
-    packet.extend_from_slice(&[0u8; TAG_LEN]);
-    let keys = initial_keys(deployment, dcid, Side::Client);
-    keys.packet
-        .local
-        .encrypt(u64::from(number), &mut packet, header_len);
-    keys.header.local.encrypt(pn_offset, &mut packet);
-    (packet, pn_offset)
+    client_initial_with_pn_len(
+        deployment,
+        version,
+        dcid,
+        token,
+        u64::from(number),
+        4,
+        frames,
+    )
 }
 
 #[test]
@@ -754,3 +779,122 @@ fn bound_keys_know_a_packet_under_the_keys_before_an_own_update() {
     }
 }
 
+#[test]
+fn decode_packet_number_rfc_vectors_and_62bit_bounds() {
+    let m = MAX_QUIC_PACKET_NUMBER;
+    assert_eq!(m, (1u64 << 62) - 1);
+
+    // All 11 independent RFC 9000 appendix A.3 vectors across 1, 2, 3, and 4 byte widths,
+    // plus final 62-bit upper-bound validation (M + 1 is an internal expected_pn only).
+    let vectors: [(u64, u32, usize, Option<u64>, &str); 11] = [
+        (0xa82f_30eb, 0x9b32, 2, Some(0xa82f_9b32), "RFC A.3 example"),
+        (251, 4, 1, Some(260), "largest_pn = 250"),
+        (1 << 24, 0, 3, Some(1 << 24), "3-byte width crossing 2^24"),
+        (1 << 32, 0, 1, Some(1 << 32), "crossing 32-bit boundary"),
+        (384, 0, 1, Some(512), "lower half-window equality"),
+        (256, 128, 1, Some(384), "upper half-window equality"),
+        (256, 129, 1, Some(129), "just above upper half-window"),
+        (
+            0,
+            0xffff_ffff,
+            4,
+            Some((1 << 32) - 1),
+            "4-byte full value without history",
+        ),
+        (m, 255, 1, Some(m), "largest valid 62-bit value"),
+        (
+            m + 1,
+            255,
+            1,
+            Some(m),
+            "recover M with expected M+1 (stale, not fresh)",
+        ),
+        (m + 1, 0, 1, None, "reject 2^62 above 62-bit bound"),
+    ];
+    for (expected_pn, truncated, pn_len, want, label) in vectors {
+        assert_eq!(
+            decode_packet_number(expected_pn, truncated, pn_len),
+            want,
+            "vector failed: {label}"
+        );
+    }
+
+    // Defensive input validation.
+    assert_eq!(decode_packet_number(0, 0, 0), None);
+    assert_eq!(decode_packet_number(0, 0, 5), None);
+    assert_eq!(decode_packet_number(0, 0x100, 1), None);
+    assert_eq!(decode_packet_number(0, 0x1_0000, 2), None);
+    assert_eq!(decode_packet_number(0, 0x100_0000, 3), None);
+    assert_eq!(decode_packet_number(m + 2, 0, 1), None);
+}
+
+#[test]
+fn open_client_initial_variable_pn_widths_and_u32_max_crossing() {
+    let deployment = Deployment::new(&ServerKeys::generate().public_key());
+    let dcid = [0x42u8; 16];
+    let frames: Vec<u8> = (0..180u16).map(|i| (i as u8).wrapping_mul(3)).collect();
+
+    let cases: [(u64, usize, u64); 8] = [
+        (0, 1, 0),
+        (260, 1, 251),
+        (0x0001_0000, 2, 0x0001_0000),
+        (1 << 24, 3, 1 << 24),
+        (u64::from(u32::MAX), 4, 0),
+        (1 << 32, 1, 1 << 32),
+        (1 << 32, 2, 1 << 32),
+        (MAX_QUIC_PACKET_NUMBER, 1, MAX_QUIC_PACKET_NUMBER),
+    ];
+
+    for (full_pn, pn_len, expected_pn) in cases {
+        let (packet, pn_offset) =
+            client_initial_with_pn_len(&deployment, 1, &dcid, &[], full_pn, pn_len, &frames);
+        let mut scratch = packet.clone();
+        let (opened, range) = open_client_initial_with_expected(
+            &deployment,
+            &dcid,
+            &mut scratch,
+            pn_offset,
+            expected_pn,
+        )
+        .expect("variable-width Initial packet must open");
+        assert_eq!(opened, full_pn);
+        assert_eq!(&scratch[range], &frames[..]);
+
+        // Cross-check against quinn's server Initial PacketKey for the same expanded PN.
+        let server_keys = initial_keys(&deployment, &dcid, Side::Server);
+        let mut q_scratch = packet.clone();
+        server_keys.header.remote.decrypt(pn_offset, &mut q_scratch);
+        let header_len = pn_offset + pn_len;
+        let (hdr, body) = q_scratch.split_at_mut(header_len);
+        let mut body_bytes = BytesMut::from(&*body);
+        server_keys
+            .packet
+            .remote
+            .decrypt(full_pn, hdr, &mut body_bytes)
+            .expect("quinn server Initial key must open the same packet");
+        assert_eq!(&body_bytes[..], &frames[..]);
+    }
+
+    // Packet number 2^62 encoded as 1-byte 0 with expected_pn = M + 1 must be rejected
+    // before decryption by the 62-bit upper bound check.
+    let (packet, pn_offset) = client_initial_with_pn_len(
+        &deployment,
+        1,
+        &dcid,
+        &[],
+        MAX_QUIC_PACKET_NUMBER + 1,
+        1,
+        &frames,
+    );
+    let mut scratch = packet;
+    assert!(
+        open_client_initial_with_expected(
+            &deployment,
+            &dcid,
+            &mut scratch,
+            pn_offset,
+            MAX_QUIC_PACKET_NUMBER + 1,
+        )
+        .is_none()
+    );
+}

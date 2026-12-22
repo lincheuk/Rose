@@ -6,7 +6,10 @@ use crate::config::{
 };
 use crate::congestion::{AckWitness, ClosePass, PathKick};
 use crate::crypto;
-use crate::flight::{Flight, INITIAL_DCID_LEN, Record, ReplayCache, Seen, Verified};
+use crate::flight::{
+    Flight, INITIAL_DCID_LEN, Record, ReplayCache, Seen, ServerTakeover, TerminalOutcome, Verified,
+    derive_listener_active_lifetime,
+};
 use crate::keys::{Deployment, ServerKeys, ServerPublicKey, UID_LEN, UserKey};
 use crate::mask::{Mask, Shape};
 use crate::noise::{self, Message1, ServerHandshake};
@@ -310,6 +313,89 @@ pub(crate) fn build_user_table(
     Ok(table)
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestListenerEvents {
+    inner: std::sync::Mutex<TestListenerEventsInner>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestListenerEventsInner {
+    enqueued: Vec<(u64, [u8; 32])>,
+    observer_spawns: HashMap<u64, usize>,
+    observer_cleanups: HashMap<u64, usize>,
+    active_close_triggers: HashMap<u64, usize>,
+    path_confirm_calls: HashMap<u64, usize>,
+    abandoned_in_drop: Vec<u64>,
+    rejected_full: Vec<(u64, Option<quinn::ConnectionError>)>,
+    rejected_closed_flag: Vec<(u64, Option<quinn::ConnectionError>)>,
+    rejected_closed_channel: Vec<(u64, Option<quinn::ConnectionError>)>,
+}
+
+#[cfg(test)]
+impl TestListenerEvents {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TestListenerEventsInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record_enqueued(&self, attempt_id: u64, ephemeral: [u8; 32]) {
+        self.lock().enqueued.push((attempt_id, ephemeral));
+    }
+
+    fn record_observer_spawn(&self, attempt_id: u64) {
+        *self.lock().observer_spawns.entry(attempt_id).or_default() += 1;
+    }
+
+    fn record_observer_cleanup(&self, attempt_id: u64) {
+        *self.lock().observer_cleanups.entry(attempt_id).or_default() += 1;
+    }
+
+    fn record_active_close(&self, attempt_id: u64) {
+        *self
+            .lock()
+            .active_close_triggers
+            .entry(attempt_id)
+            .or_default() += 1;
+    }
+
+    fn record_path_confirm(&self, attempt_id: u64) {
+        *self
+            .lock()
+            .path_confirm_calls
+            .entry(attempt_id)
+            .or_default() += 1;
+    }
+
+    fn record_abandoned_in_drop(&self, attempt_id: u64) {
+        self.lock().abandoned_in_drop.push(attempt_id);
+    }
+
+    fn record_rejected_full(&self, attempt_id: u64, close_reason: Option<quinn::ConnectionError>) {
+        self.lock().rejected_full.push((attempt_id, close_reason));
+    }
+
+    fn record_rejected_closed_flag(
+        &self,
+        attempt_id: u64,
+        close_reason: Option<quinn::ConnectionError>,
+    ) {
+        self.lock()
+            .rejected_closed_flag
+            .push((attempt_id, close_reason));
+    }
+
+    fn record_rejected_closed_channel(
+        &self,
+        attempt_id: u64,
+        close_reason: Option<quinn::ConnectionError>,
+    ) {
+        self.lock()
+            .rejected_closed_channel
+            .push((attempt_id, close_reason));
+    }
+}
+
 /// State shared by the socket filter, the handshake sessions and the accept loop.
 pub(crate) struct ServerShared {
     pub(crate) keys: ServerKeys,
@@ -332,6 +418,13 @@ pub(crate) struct ServerShared {
     /// is passed to quinn any more, because a closed quinn endpoint refuses new
     /// connections with a packet instead of ignoring them.
     closed: AtomicBool,
+    /// Serializes `accept_loop`'s full `mpsc::Sender::try_send` (permit acquisition plus
+    /// publish) with [`BudListener::drop`]'s `mpsc::Receiver::close`, so an in-flight send
+    /// can never slip past the drain loop on drop. Never hold across `.await`, cache locks,
+    /// or Quinn calls.
+    delivery_closed: std::sync::Mutex<bool>,
+    #[cfg(test)]
+    pub(crate) events: TestListenerEvents,
 }
 
 impl ServerShared {
@@ -343,7 +436,7 @@ impl ServerShared {
             .cloned()
     }
 
-    /// The checks of section 4.4 for a datagram that would start a new connection, in
+    /// The checks of section 8.1 for a datagram that would start a new connection, in
     /// order of increasing cost. Only a datagram that passes all of them reaches quinn,
     /// as a first flight ([`Admit::FirstFlight`]).
     fn admit_first_flight(
@@ -352,17 +445,17 @@ impl ServerShared {
         header: &LongHeader<'_>,
         remote: SocketAddr,
     ) -> Admit {
-        self.admit_first_flight_at(datagram, header, remote, Instant::now(), unix_now())
+        self.admit_first_flight_with_wall(datagram, header, remote, unix_now())
     }
 
-    /// [`ServerShared::admit_first_flight`] at the time `now`, with `wall` on the
-    /// clock that timestamps are compared with (`None`: that clock gives no time).
-    fn admit_first_flight_at(
+    /// [`ServerShared::admit_first_flight`] with `wall` on the clock that timestamps are
+    /// compared with (`None`: that clock gives no time). Cache consumption entries sample
+    /// their monotonic clock inside the cache lock.
+    fn admit_first_flight_with_wall(
         &self,
         datagram: &[u8],
         header: &LongHeader<'_>,
         remote: SocketAddr,
-        now: Instant,
         wall: Option<u32>,
     ) -> Admit {
         let counters = &self.counters;
@@ -379,11 +472,18 @@ impl ServerShared {
             return malformed();
         };
 
-        // 1. Decrypt the Initial packet with the keys derived from the deployment key.
+        // 1. Decrypt the Initial packet with the keys derived from the deployment key,
+        //    expanding truncated packet numbers around the recorded expected number for
+        //    this `(dcid, remote)` pair (or 0 when unknown/other address/Initial closed).
+        let expected_pn = self.cache.expected_initial_pn(&dcid, remote);
         let mut scratch = datagram[..header.packet_len].to_vec();
-        let Some((number, frames)) =
-            packet::open_client_initial(&self.deployment, &dcid, &mut scratch, header.pn_offset)
-        else {
+        let Some((number, frames)) = packet::open_client_initial_with_expected(
+            &self.deployment,
+            &dcid,
+            &mut scratch,
+            header.pn_offset,
+            expected_pn,
+        ) else {
             return malformed();
         };
         let Some(crypto_stream) = first_flight_crypto(&scratch[frames]) else {
@@ -402,14 +502,10 @@ impl ServerShared {
 
         // 3. Replay cache: nothing is recorded, but the packet number of a flight
         // that is sent again is noted.
-        match self.cache.check(
-            &message.ephemeral,
-            &dcid,
-            remote,
-            &crypto_stream,
-            number,
-            now,
-        ) {
+        match self
+            .cache
+            .check(&message.ephemeral, &dcid, remote, &crypto_stream, number)
+        {
             Seen::New => {}
             // QUIC retransmitting its own first flight: quinn deduplicates by packet
             // number. So does the table of reply ports, in its way: a flight that
@@ -418,7 +514,7 @@ impl ServerShared {
             // nothing about where the client is.
             Seen::Retransmission { fresh } => return Admit::FirstFlight { fresh },
             // Also a flight on record that is sent again from another address while
-            // its handshake runs: see `admit_long` on 0-RTT packets.
+            // its handshake runs, or after Initial retransmissions closed: see `admit_long`.
             Seen::Replay => {
                 counters.replayed.fetch_add(1, Ordering::Relaxed);
                 return Admit::Drop;
@@ -483,7 +579,7 @@ impl ServerShared {
                 settings,
             }),
         };
-        if !self.cache.insert(record, now, wall) {
+        if !self.cache.insert(record, wall) {
             counters.overflow.fetch_add(1, Ordering::Relaxed);
             return Admit::Drop;
         }
@@ -530,7 +626,7 @@ impl ServerShared {
             // elsewhere if it had dropped the first one, as it does when too many
             // connections wait to be accepted.
             LongType::ZeroRtt => <[u8; INITIAL_DCID_LEN]>::try_from(header.dcid)
-                .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote, Instant::now())),
+                .is_ok_and(|dcid| self.cache.begun_by(&dcid, remote)),
             // Clients never send Retry.
             LongType::Retry => false,
         }
@@ -632,6 +728,15 @@ enum HandshakeState {
     Failed,
 }
 
+/// Stealth-specific attempt ownership carried inside [`BudIncoming`] for
+/// [`crate::BudServer::serve_connection`] takeover and [`BudListener`]'s drop drain.
+struct StealthHandle {
+    flight: Arc<Flight>,
+    shared: Arc<ServerShared>,
+    attempt_id: u64,
+    ephemeral: [u8; 32],
+}
+
 /// A connection whose first flight was verified.
 ///
 /// It is yielded as soon as handshake message 1 has been authenticated, before the
@@ -639,6 +744,12 @@ enum HandshakeState {
 /// right away. Until [`BudIncoming::handshake_confirmed`] resolves, that data may be a
 /// replay of an earlier connection attempt if the server lost its replay cache (restart),
 /// so only idempotent requests should be acted upon before then.
+///
+/// In the Stealth appearance the listener's handshake observer holds an internal clone of
+/// `connection` until the handshake completes, fails, or reaches its active deadline. If
+/// an application rejects an accepted unconfirmed connection early and wants it closed
+/// right away rather than waiting for handshake completion or the active deadline, call
+/// `incoming.connection.close(...)` before dropping `incoming`.
 pub struct BudIncoming {
     /// The QUIC connection.
     pub connection: quinn::Connection,
@@ -657,6 +768,7 @@ pub struct BudIncoming {
     /// another address.
     pub(crate) path_kick: Option<PathWatch>,
     state: watch::Receiver<HandshakeState>,
+    stealth: Option<StealthHandle>,
 }
 
 impl BudIncoming {
@@ -668,6 +780,62 @@ impl BudIncoming {
         match self.state.wait_for(|s| *s != HandshakeState::Pending).await {
             Ok(state) => *state == HandshakeState::Confirmed,
             Err(_) => false,
+        }
+    }
+
+    /// Synchronous server takeover inside [`Flight`]'s serialized arbiter (`None` for H3).
+    pub(crate) fn takeover_by_server(&self, budget: Duration) -> Option<ServerTakeover> {
+        self.stealth
+            .as_ref()
+            .map(|stealth| stealth.flight.takeover_by_server(budget))
+    }
+
+    /// Cleans the replay-cache entry for this Stealth attempt by attempt id.
+    pub(crate) fn finish_stealth_attempt(&self) {
+        if let Some(stealth) = &self.stealth {
+            stealth
+                .shared
+                .cache
+                .finish(stealth.attempt_id, &stealth.ephemeral);
+        }
+    }
+
+    /// Resolves a server-side deadline expiry against [`Flight`]'s arbiter (or the H3
+    /// watch state), cleaning the Stealth cache entry on failure and preserving an
+    /// already-committed [`TerminalOutcome::Completed`].
+    pub(crate) fn resolve_deadline_expired(&self) -> bool {
+        match &self.stealth {
+            Some(stealth) => {
+                if stealth.flight.try_expire() == TerminalOutcome::Completed {
+                    true
+                } else {
+                    stealth
+                        .shared
+                        .cache
+                        .finish(stealth.attempt_id, &stealth.ephemeral);
+                    false
+                }
+            }
+            None => *self.state.borrow() == HandshakeState::Confirmed,
+        }
+    }
+
+    /// Abandons an unread queued connection drained by [`BudListener::drop`].
+    fn abandon_queued(self) {
+        if let Some(stealth) = &self.stealth {
+            let _ = stealth.flight.abandon_in_queue();
+            stealth
+                .shared
+                .cache
+                .finish(stealth.attempt_id, &stealth.ephemeral);
+            #[cfg(test)]
+            stealth
+                .shared
+                .events
+                .record_abandoned_in_drop(stealth.attempt_id);
+            if self.connection.close_reason().is_none() {
+                self.connection.close(0u32.into(), b"");
+            }
         }
     }
 }
@@ -693,6 +861,7 @@ impl BudIncoming {
             remote_address,
             path_kick: None,
             state: watch::channel(HandshakeState::Confirmed).1,
+            stealth: None,
         }
     }
 }
@@ -824,6 +993,17 @@ impl BudListener {
     /// [`BudListener::bind`] binds it, the TCP port of the fallback included, and a
     /// larger set is refused.
     pub fn bind_ports(ip: IpAddr, ports: &PortSet, config: BudListenerConfig) -> Result<Self> {
+        Self::bind_ports_with_active_lifetime(ip, ports, config, None)
+    }
+
+    /// Internal form of [`BudListener::bind_ports`] allowing [`crate::BudServer`] to pass
+    /// its active handshake lifetime (`None` derives from local `max_idle_timeout`).
+    pub(crate) fn bind_ports_with_active_lifetime(
+        ip: IpAddr,
+        ports: &PortSet,
+        config: BudListenerConfig,
+        active_lifetime: Option<Duration>,
+    ) -> Result<Self> {
         #[cfg(feature = "h3")]
         if matches!(config.appearance, ServerAppearance::H3(_)) {
             if ports.len() > 1 {
@@ -848,7 +1028,7 @@ impl BudListener {
             })?;
             sockets.push(socket);
         }
-        Self::from_sockets(sockets, config)
+        Self::from_sockets_with_active_lifetime(sockets, config, active_lifetime)
     }
 
     /// Starts serving on already bound UDP sockets as one listener; see
@@ -858,6 +1038,17 @@ impl BudListener {
     pub fn from_sockets(
         sockets: Vec<std::net::UdpSocket>,
         config: BudListenerConfig,
+    ) -> Result<Self> {
+        Self::from_sockets_with_active_lifetime(sockets, config, None)
+    }
+
+    /// Internal form of [`BudListener::from_sockets`] allowing [`crate::BudServer`] (and
+    /// tests) to specify an explicit Stealth active handshake lifetime (`None` derives from
+    /// local `max_idle_timeout`).
+    pub(crate) fn from_sockets_with_active_lifetime(
+        sockets: Vec<std::net::UdpSocket>,
+        config: BudListenerConfig,
+        active_lifetime: Option<Duration>,
     ) -> Result<Self> {
         if sockets.is_empty() {
             return Err(Error::Config("a listener needs a socket"));
@@ -891,7 +1082,9 @@ impl BudListener {
         let pass = Arc::new(ClosePass::default());
         let mut transport = config.transport.clone();
         transport.congestion = Some(pass.wrap(transport.congestion.take()));
-        let transport = Arc::new(transport.build()?);
+        let transport = Arc::new(transport.build_stealth()?);
+        let active_lifetime = active_lifetime
+            .unwrap_or_else(|| derive_listener_active_lifetime(config.transport.max_idle_timeout));
         let users = build_user_table(config.users, &config.keys.public_key())?;
         let deployment = Deployment::new(&config.keys.public_key());
         let mask = Mask::new(deployment.mask_key());
@@ -915,6 +1108,7 @@ impl BudListener {
             cache: ReplayCache::new(
                 config.replay_cache_capacity,
                 config.accept_backlog.saturating_mul(2),
+                active_lifetime,
             ),
             accept_zero_rtt: config.accept_zero_rtt,
             users: RwLock::new(users),
@@ -924,6 +1118,9 @@ impl BudListener {
             replies: replies.clone(),
             counters: FilterCounters::default(),
             closed: AtomicBool::new(false),
+            delivery_closed: std::sync::Mutex::new(false),
+            #[cfg(test)]
+            events: TestListenerEvents::default(),
         });
 
         let socket_counters = Arc::new(SocketCounters::default());
@@ -1113,16 +1310,55 @@ impl BudListener {
             task.abort();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn stealth_shared(&self) -> Option<Arc<ServerShared>> {
+        match &self.flavor {
+            Flavor::Stealth(shared) => Some(shared.clone()),
+            #[cfg(feature = "h3")]
+            Flavor::H3(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn socket_replies(&self) -> Option<&ReplyPorts> {
+        self.socket.replies()
+    }
 }
 
 impl Drop for BudListener {
-    /// Dropping the listener stops new connections from being accepted. Connections that
+    /// Dropping the listener stops new connections from being accepted and closes any
+    /// unread Stealth connections still waiting in the accept queue. Connections that
     /// were already handed out keep working until they are closed.
     ///
     /// In the HTTP/3 appearance the connections that have not authenticated are
     /// closed, and the TCP fallback with its connections ends.
     fn drop(&mut self) {
+        // 1. Serialize closing the receiver against accept_loop's `try_send` (permit
+        //    acquisition plus publish) under `delivery_closed`. Both the lock guard and
+        //    the `&mut self.incoming` borrow end before `self.stop()`.
+        match &self.flavor {
+            Flavor::Stealth(shared) => {
+                let mut closed = shared
+                    .delivery_closed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *closed = true;
+                self.incoming.get_mut().close();
+            }
+            #[cfg(feature = "h3")]
+            Flavor::H3(_) => {}
+        }
+        // 2. Stop accepting new connections.
         self.stop();
+        // 3. Drain unread queued items and run cleanup/close outside any gate lock.
+        let mut queued = Vec::new();
+        while let Ok(incoming) = self.incoming.get_mut().try_recv() {
+            queued.push(incoming);
+        }
+        for incoming in queued {
+            incoming.abandon_queued();
+        }
     }
 }
 
@@ -1186,7 +1422,7 @@ impl PerConnection {
         transport.congestion = Some(self.pass.wrap(factory));
         // The listener's transport was validated when it was bound; only the controller
         // differs here, so building cannot fail in practice.
-        let transport = transport.build().ok()?;
+        let transport = transport.build_stealth().ok()?;
         let mut config = self.base.clone();
         config.transport_config(Arc::new(transport));
         Some((Arc::new(config), kick))
@@ -1306,6 +1542,111 @@ fn confirm_path(kick: &Arc<PathKick>, socket: &BudSocket, remote: SocketAddr) {
     }
 }
 
+/// Sleeps until `std::time::Instant::now() >= deadline`, guarding against any early timer
+/// wheel wakeup so deadline checks inside [`Flight`] never fire before the monotonic target.
+pub(crate) async fn sleep_until_std(deadline: Instant) {
+    loop {
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    }
+}
+
+enum DeliveryOutcome {
+    Delivered,
+    Full,
+    ClosedFlag,
+    ClosedChannel,
+}
+
+/// Attempts to deliver `incoming` under `shared.delivery_closed`, serializing both
+/// capacity acquisition and channel publication against [`BudListener::drop`].
+fn try_deliver_incoming(
+    shared: &ServerShared,
+    sender: &mpsc::Sender<BudIncoming>,
+    incoming: BudIncoming,
+) -> DeliveryOutcome {
+    let outcome = {
+        let closed = shared
+            .delivery_closed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            Err((DeliveryOutcome::ClosedFlag, incoming))
+        } else {
+            match sender.try_send(incoming) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(rejected)) => {
+                    Err((DeliveryOutcome::Full, rejected))
+                }
+                Err(mpsc::error::TrySendError::Closed(rejected)) => {
+                    Err((DeliveryOutcome::ClosedChannel, rejected))
+                }
+            }
+        }
+    };
+    // Drop `rejected` only after releasing `delivery_closed`.
+    match outcome {
+        Ok(()) => DeliveryOutcome::Delivered,
+        Err((status, rejected)) => {
+            drop(rejected);
+            status
+        }
+    }
+}
+
+/// Observes one delivered Stealth connection until its handshake finishes, its connection
+/// closes, or `active_deadline` expires, then cleans the cache entry and publishes the
+/// terminal handshake state.
+#[allow(clippy::too_many_arguments)]
+async fn observe_handshake(
+    connection: quinn::Connection,
+    established: quinn::ZeroRttAccepted,
+    shared: Arc<ServerShared>,
+    attempt_id: u64,
+    ephemeral: [u8; 32],
+    flight: Arc<Flight>,
+    active_deadline: Instant,
+    watched: Option<(Arc<PathKick>, Arc<BudSocket>)>,
+    state_sender: watch::Sender<HandshakeState>,
+) {
+    // `established` resolves when the handshake completes or the connection ends (on a
+    // server its boolean value is meaningless). When it resolves without an earlier
+    // `Completed` commit, `try_fail()` explicitly locks `Failed`. When `active_deadline`
+    // fires first, `try_expire()` decides inside `Flight::terminal`.
+    let (final_outcome, timed_out) = tokio::select! {
+        _ = established => (flight.try_fail(), false),
+        () = sleep_until_std(active_deadline) => (flight.try_expire(), true),
+    };
+    shared.cache.finish(attempt_id, &ephemeral);
+    #[cfg(test)]
+    shared.events.record_observer_cleanup(attempt_id);
+    match final_outcome {
+        TerminalOutcome::Completed => {
+            if let Some((kick, socket)) = watched.filter(|_| flight.try_claim_path_confirm()) {
+                #[cfg(test)]
+                shared.events.record_path_confirm(attempt_id);
+                confirm_path(&kick, &socket, flight.remote);
+            }
+            let _ = state_sender.send(HandshakeState::Confirmed);
+        }
+        TerminalOutcome::Failed => {
+            // Only initiate local close on the deadline branch and only when no close
+            // reason is already observed, avoiding clobbering peer/transport errors.
+            if timed_out && connection.close_reason().is_none() {
+                #[cfg(test)]
+                shared.events.record_active_close(attempt_id);
+                connection.close(0u32.into(), b"");
+            }
+            let _ = state_sender.send(HandshakeState::Failed);
+        }
+        TerminalOutcome::Pending => {
+            unreachable!("established resolved or active_deadline elapsed")
+        }
+    }
+}
+
 /// Turns the connections quinn offers into [`BudIncoming`] values.
 ///
 /// Every offered connection is either accepted or ignored; it is never refused, retried
@@ -1319,7 +1660,9 @@ async fn accept_loop(
     while let Some(incoming) = endpoint.accept().await {
         let dcid = incoming.orig_dst_cid();
         // Only a first flight the socket filter verified, and only once.
-        let Some((ephemeral, flight)) = shared.cache.begin_accept(&dcid, Instant::now()) else {
+        let Some((attempt_id, ephemeral, flight, active_deadline)) =
+            shared.cache.begin_accept(&dcid)
+        else {
             shared.counters.ignored.fetch_add(1, Ordering::Relaxed);
             incoming.ignore();
             continue;
@@ -1341,7 +1684,8 @@ async fn accept_loop(
         let connecting = match accepted {
             Ok(connecting) => connecting,
             Err(_) => {
-                shared.cache.finish(&ephemeral);
+                let _ = flight.try_fail();
+                shared.cache.finish(attempt_id, &ephemeral);
                 continue;
             }
         };
@@ -1349,38 +1693,17 @@ async fn accept_loop(
         let watched = path_kick
             .as_ref()
             .map(|watch| (watch.kick.clone(), watch.socket.clone()));
-        let connection = match connecting.into_0rtt() {
-            Ok((connection, established)) => {
-                let shared = shared.clone();
-                let flight = flight.clone();
-                tokio::spawn(async move {
-                    // Resolves when the handshake completes or the connection is lost,
-                    // and does not say which (on a server its value is always
-                    // `false`). The session does: it has accepted the client's finish
-                    // tag or it has not. A Handshake packet that authenticated is not
-                    // enough, since a connection can be lost after one that carried
-                    // something else.
-                    established.await;
-                    shared.cache.finish(&ephemeral);
-                    let confirmed = flight.is_complete();
-                    if let Some((kick, socket)) = watched.filter(|_| confirmed) {
-                        confirm_path(&kick, &socket, flight.remote);
-                    }
-                    let _ = state_sender.send(if confirmed {
-                        HandshakeState::Confirmed
-                    } else {
-                        HandshakeState::Failed
-                    });
-                });
-                connection
-            }
+        let (connection, established) = match connecting.into_0rtt() {
+            Ok(pair) => pair,
             // quinn always grants 0.5-RTT access on the server side; if that ever changes,
             // give the connection up rather than hand out something half-working.
             Err(_) => {
-                shared.cache.finish(&ephemeral);
+                let _ = flight.try_fail();
+                shared.cache.finish(attempt_id, &ephemeral);
                 continue;
             }
         };
+        let conn_for_observer = connection.clone();
         let incoming = BudIncoming {
             connection,
             user: flight.user.clone(),
@@ -1390,13 +1713,80 @@ async fn accept_loop(
             remote_address: flight.remote,
             path_kick,
             state,
+            stealth: Some(StealthHandle {
+                flight: flight.clone(),
+                shared: shared.clone(),
+                attempt_id,
+                ephemeral,
+            }),
         };
-        match sender.try_send(incoming) {
-            Ok(()) => {}
-            // Backlog full: dropping the value closes the connection, which has
-            // nothing of the application's to send yet.
-            Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => break,
+        match try_deliver_incoming(&shared, &sender, incoming) {
+            DeliveryOutcome::Delivered => {
+                #[cfg(test)]
+                {
+                    shared.events.record_enqueued(attempt_id, ephemeral);
+                    shared.events.record_observer_spawn(attempt_id);
+                }
+                // Spawn the observer only after enqueue succeeds so rejected connections
+                // never linger behind an observer's strong Connection handle.
+                tokio::spawn(observe_handshake(
+                    conn_for_observer,
+                    established,
+                    shared.clone(),
+                    attempt_id,
+                    ephemeral,
+                    flight,
+                    active_deadline,
+                    watched,
+                    state_sender,
+                ));
+            }
+            DeliveryOutcome::Full => {
+                // Backlog full: do not spawn an observer; lock out future uncompleted
+                // commits (preserving any already-committed Completed as "handshake
+                // succeeded, delivery rejected, connection closed"), clear the cache entry,
+                // and close explicitly.
+                let _ = flight.try_fail();
+                shared.cache.finish(attempt_id, &ephemeral);
+                if conn_for_observer.close_reason().is_none() {
+                    conn_for_observer.close(0u32.into(), b"");
+                }
+                #[cfg(test)]
+                shared
+                    .events
+                    .record_rejected_full(attempt_id, conn_for_observer.close_reason());
+                drop((conn_for_observer, established, state_sender));
+            }
+            DeliveryOutcome::ClosedFlag => {
+                let _ = flight.try_fail();
+                shared.cache.finish(attempt_id, &ephemeral);
+                if conn_for_observer.close_reason().is_none() {
+                    conn_for_observer.close(0u32.into(), b"");
+                }
+                #[cfg(test)]
+                shared
+                    .events
+                    .record_rejected_closed_flag(attempt_id, conn_for_observer.close_reason());
+                drop((conn_for_observer, established, state_sender));
+                break;
+            }
+            DeliveryOutcome::ClosedChannel => {
+                let _ = flight.try_fail();
+                shared.cache.finish(attempt_id, &ephemeral);
+                if conn_for_observer.close_reason().is_none() {
+                    conn_for_observer.close(0u32.into(), b"");
+                }
+                #[cfg(test)]
+                shared
+                    .events
+                    .record_rejected_closed_channel(attempt_id, conn_for_observer.close_reason());
+                drop((conn_for_observer, established, state_sender));
+                break;
+            }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/listener.rs"]
+mod tests;

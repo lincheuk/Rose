@@ -5,9 +5,10 @@ use crate::budget::DatagramBudget;
 use crate::congestion::{
     BrutalFactory, CongestionControl, bbr_factory, cubic_factory, is_configurable_rate,
 };
+use crate::flight::{MAX_ACTIVE_LIFETIME, ServerTakeover};
 use crate::listener::{
     BudIncoming, BudListener, BudListenerConfig, BudStats, BudUser, CongestionSelector, Follow,
-    MAX_LISTEN_PORTS, ServerAppearance, ServerSettings,
+    MAX_LISTEN_PORTS, ServerAppearance, ServerSettings, sleep_until_std,
 };
 use crate::ports::PortSet;
 use crate::protocol::{
@@ -405,6 +406,11 @@ impl<D: Dialer + 'static> BudServer<D> {
         listener
     }
 
+    /// Active handshake lifetime for Stealth listeners owned by this server.
+    fn active_lifetime(&self) -> Duration {
+        self.inner.config.handshake_timeout.min(MAX_ACTIVE_LIFETIME)
+    }
+
     /// Binds the UDP socket on [`BudServerConfig::listen`], and one for every port of
     /// [`BudServerConfig::hop_ports`].
     pub async fn bind(&self) -> Result<Arc<BudListener>> {
@@ -420,20 +426,28 @@ impl<D: Dialer + 'static> BudServer<D> {
             return self.bind_socket(std::net::UdpSocket::bind(address)?);
         }
         let ports = PortSet::single(address.port()).union(&config.listen_ports());
-        let listener = BudListener::bind_ports(address.ip(), &ports, self.listener_config())?;
+        let listener = BudListener::bind_ports_with_active_lifetime(
+            address.ip(),
+            &ports,
+            self.listener_config(),
+            Some(self.active_lifetime()),
+        )?;
         Ok(self.register(Arc::new(listener)))
     }
 
     /// Starts listening on an already bound UDP socket.
     pub fn bind_socket(&self, socket: std::net::UdpSocket) -> Result<Arc<BudListener>> {
-        let listener = Arc::new(BudListener::from_socket(socket, self.listener_config())?);
-        Ok(self.register(listener))
+        self.bind_sockets(vec![socket])
     }
 
     /// Starts listening on already bound UDP sockets as one listener; see
     /// [`BudListener::from_sockets`].
     pub fn bind_sockets(&self, sockets: Vec<std::net::UdpSocket>) -> Result<Arc<BudListener>> {
-        let listener = Arc::new(BudListener::from_sockets(sockets, self.listener_config())?);
+        let listener = Arc::new(BudListener::from_sockets_with_active_lifetime(
+            sockets,
+            self.listener_config(),
+            Some(self.active_lifetime()),
+        )?);
         Ok(self.register(listener))
     }
 
@@ -522,15 +536,52 @@ impl<D: Dialer + 'static> BudServer<D> {
         let (confirmed_tx, confirmed) = watch::channel(None::<bool>);
         let handshake_timeout = config.handshake_timeout;
         let confirming = connection.clone();
-        tokio::spawn(async move {
-            let live = tokio::time::timeout(handshake_timeout, incoming.handshake_confirmed())
-                .await
-                .unwrap_or(false);
-            if !live {
-                confirming.close(0u32.into(), b"");
+        // Take over synchronously inside Flight's arbiter before spawning the confirmation
+        // task so `t_serve` and `min(D_listener, D_server)` are fixed without task-polling
+        // drift, and the task reuses the returned absolute deadline directly.
+        match incoming.takeover_by_server(handshake_timeout) {
+            Some(ServerTakeover::AlreadyCompleted) => {
+                let _ = confirmed_tx.send(Some(true));
             }
-            let _ = confirmed_tx.send(Some(live));
-        });
+            Some(ServerTakeover::Failed) => {
+                incoming.finish_stealth_attempt();
+                if confirming.close_reason().is_none() {
+                    confirming.close(0u32.into(), b"");
+                }
+                let _ = confirmed_tx.send(Some(false));
+            }
+            Some(ServerTakeover::Active { effective_deadline }) => {
+                tokio::spawn(async move {
+                    let live = tokio::select! {
+                        confirmed = incoming.handshake_confirmed() => confirmed,
+                        () = sleep_until_std(effective_deadline) => {
+                            incoming.resolve_deadline_expired()
+                        }
+                    };
+                    if !live {
+                        incoming.finish_stealth_attempt();
+                        if confirming.close_reason().is_none() {
+                            confirming.close(0u32.into(), b"");
+                        }
+                    }
+                    let _ = confirmed_tx.send(Some(live));
+                });
+            }
+            // HTTP/3 appearance: already authenticated (`BudIncoming::confirmed`); retain
+            // baseline confirmation and timeout behaviour.
+            None => {
+                tokio::spawn(async move {
+                    let live =
+                        tokio::time::timeout(handshake_timeout, incoming.handshake_confirmed())
+                            .await
+                            .unwrap_or_else(|_| incoming.resolve_deadline_expired());
+                    if !live && confirming.close_reason().is_none() {
+                        confirming.close(0u32.into(), b"");
+                    }
+                    let _ = confirmed_tx.send(Some(live));
+                });
+            }
+        }
 
         let udp = (config.udp_enabled && hello.features & FEATURE_UDP != 0).then(|| {
             let relay = UdpRelay::new(

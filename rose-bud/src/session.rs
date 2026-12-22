@@ -10,7 +10,7 @@
 
 use crate::config::{BUD_VERSION, MAX_SERVER_SETTINGS};
 use crate::crypto::{self, HASH_LEN};
-use crate::flight::Flight;
+use crate::flight::{CompleteReject, Flight};
 use crate::keys::Deployment;
 use crate::listener::ServerShared;
 use crate::noise::{self, FINISH_LEN, TrafficSecrets};
@@ -24,8 +24,8 @@ use quinn::crypto::{
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{ConnectionId, Side, TransportError, TransportErrorCode};
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
@@ -335,15 +335,23 @@ impl BudSession {
         if !matches {
             return Err(protocol_violation("finish tag rejected"));
         }
-        self.peer_finished = true;
-        // The handshake is over: nothing is opened under the 0-RTT secret from here on
-        // that quinn has no key for already.
+        // The handshake is over either way: nothing is opened under the 0-RTT secret
+        // from here on that quinn has no key for already.
         if let Some(mut secret) = self.server.early_secret.take() {
             secret.zeroize();
         }
-        if let Some(flight) = &self.server.flight {
-            flight.complete();
+        if let Some(flight) = &self.server.flight
+            && let Err(reject) = flight.try_complete()
+        {
+            let reason = match reject {
+                CompleteReject::MissingDeadline => "handshake missing active deadline",
+                CompleteReject::DeadlineExceeded | CompleteReject::AlreadyTerminated => {
+                    "handshake deadline exceeded"
+                }
+            };
+            return Err(protocol_violation(reason));
         }
+        self.peer_finished = true;
         Ok(())
     }
 }
